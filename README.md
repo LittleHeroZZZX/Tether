@@ -26,7 +26,7 @@ Orchestrate tasks, live sessions, handoff notifications, and remote SSH workspac
 ---
 
 <p align="center">
-  <img src="docs/assets/hero-board-dark.png" alt="Tether Kanban Board (Dark Mode)" width="100%" />
+  <img src="docs/assets/hero-board-en.png" alt="Tether Kanban Board" width="100%" />
 </p>
 
 ## Why Tether?
@@ -48,7 +48,7 @@ Running multiple AI coding agents in parallel — across local repositories and 
 Switch effortlessly between a responsive Kanban board (with auto-collapsing empty lanes) and a split List + Inspector view in **Dark**, **Light**, or **System** appearance. Track **Milestones**, nested **Subtasks**, checklists, extracted URLs, and multi-session bindings per task.
 
 <p align="center">
-  <img src="docs/assets/list-inspector-light.png" alt="Tether List View and Task Inspector (Light Mode)" width="100%" />
+  <img src="docs/assets/list-inspector-en.png" alt="Tether List View and Task Inspector" width="100%" />
 </p>
 
 ### Wild Sessions Discovery
@@ -56,7 +56,7 @@ Switch effortlessly between a responsive Kanban board (with auto-collapsing empt
 Already started a conversation directly in Codex or Antigravity? Tether automatically discovers unbound ("wild") sessions across local and SSH workspaces so you can **Bind to Task** or **Convert to TODO** in one click.
 
 <p align="center">
-  <img src="docs/assets/wild-sessions-dark.png" alt="Tether Wild Sessions Discovery" width="100%" />
+  <img src="docs/assets/wild-sessions-en.png" alt="Tether Wild Sessions Discovery" width="100%" />
 </p>
 
 ### One-Click Hooks, MCP Server & Remote SSH Bridge
@@ -64,7 +64,7 @@ Already started a conversation directly in Codex or Antigravity? Tether automati
 Tether safely backs up and merges lifecycle hooks into `~/.codex/hooks.json` and `~/.gemini/config/hooks.json`, registers its built-in `tether-mcp` server (`tether_get_session_context`, `tether_bind_session`, `tether_report_status`, `tether_list_todos`), and deploys/monitors SSH remote bridges automatically.
 
 <p align="center">
-  <img src="docs/assets/settings-integrations-dark.png" alt="Tether Hooks, MCP, and SSH Remote Bridge Settings" width="100%" />
+  <img src="docs/assets/settings-integrations-en.png" alt="Tether Hooks, MCP, and SSH Remote Bridge Settings" width="100%" />
 </p>
 
 ### Native macOS Craftsmanship

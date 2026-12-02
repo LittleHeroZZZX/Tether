@@ -26,7 +26,7 @@
 ---
 
 <p align="center">
-  <img src="docs/assets/hero-board-zh.png" alt="Tether 看板视图（深色模式）" width="100%" />
+  <img src="docs/assets/hero-board-zh.png" alt="Tether 看板视图" width="100%" />
 </p>
 
 ## 为什么做 Tether？
@@ -48,7 +48,7 @@
 支持在自适应看板（自动折叠空泳道）与「列表 + 右侧分栏详情」之间无缝切换，内置**深色 / 浅色 / 跟随系统**主题。每条任务可集中管理**进展纪要（Milestones）**、**子任务层级**、检查清单、自动提取的 PR / 文档链接以及多会话绑定。
 
 <p align="center">
-  <img src="docs/assets/list-inspector-light.png" alt="Tether 列表视图与分栏详情（浅色模式）" width="100%" />
+  <img src="docs/assets/list-inspector-zh.png" alt="Tether 列表视图与分栏详情" width="100%" />
 </p>
 
 ### 野生会话（Wild Sessions）自动发现
@@ -56,7 +56,7 @@
 已经在 Codex 或 Antigravity 里直接开聊了？Tether 会自动扫描本地和远程 SSH 中尚未绑定的活跃会话，支持一键**关联到已有任务**或**转为新待办**。
 
 <p align="center">
-  <img src="docs/assets/wild-sessions-dark.png" alt="Tether 野生会话自动发现" width="100%" />
+  <img src="docs/assets/wild-sessions-zh.png" alt="Tether 野生会话自动发现" width="100%" />
 </p>
 
 ### 一键配置 Hooks、MCP 服务与 SSH 远程桥接
@@ -64,7 +64,7 @@
 自动备份并无损合并 `~/.codex/hooks.json` 与 `~/.gemini/config/hooks.json`，一键接入内置 `tether-mcp` 工具（`tether_get_session_context`、`tether_bind_session`、`tether_report_status`、`tether_list_todos`），并在设置页直观管理每台 SSH 远程主机的桥接脚本与隧道状态。
 
 <p align="center">
-  <img src="docs/assets/settings-integrations-dark.png" alt="Tether Hooks、MCP 与 SSH 远程桥接设置" width="100%" />
+  <img src="docs/assets/settings-integrations-zh.png" alt="Tether Hooks、MCP 与 SSH 远程桥接设置" width="100%" />
 </p>
 
 ### 原生 macOS 深度集成
