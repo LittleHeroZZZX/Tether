@@ -1,0 +1,269 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use tether_core::domain::TestActivationGuard;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchOptions {
+    pub is_headless: bool,
+    pub db_path: Option<String>,
+    pub socket_path: Option<String>,
+}
+
+impl LaunchOptions {
+    pub fn parse_env_and_args() -> Self {
+        let args: Vec<String> = std::env::args().collect();
+        let env: HashMap<String, String> = std::env::vars().collect();
+        Self::parse(&args, &env)
+    }
+
+    pub fn parse(arguments: &[String], environment: &HashMap<String, String>) -> Self {
+        let mut is_headless = environment
+            .get("TETHER_HEADLESS")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
+
+        let mut db_path: Option<String> = None;
+        let mut socket_path: Option<String> = None;
+
+        let mut idx = 1usize;
+        while idx < arguments.len() {
+            let arg = &arguments[idx];
+            match arg.as_str() {
+                "--headless" => is_headless = true,
+                "--db" => {
+                    if idx + 1 < arguments.len() {
+                        db_path = Some(arguments[idx + 1].clone());
+                        idx += 1;
+                    }
+                }
+                "--socket" => {
+                    if idx + 1 < arguments.len() {
+                        socket_path = Some(arguments[idx + 1].clone());
+                        idx += 1;
+                    }
+                }
+                _ => {
+                    if let Some(v) = arg.strip_prefix("--db=") {
+                        db_path = Some(v.to_string());
+                    } else if let Some(v) = arg.strip_prefix("--socket=") {
+                        socket_path = Some(v.to_string());
+                    }
+                }
+            }
+            idx += 1;
+        }
+
+        Self {
+            is_headless,
+            db_path,
+            socket_path,
+        }
+    }
+
+    pub fn suppresses_activation(environment: &HashMap<String, String>) -> bool {
+        if TestActivationGuard::is_suppressed_in_env(environment) {
+            return true;
+        }
+        environment
+            .get("TETHER_E2E_BACKGROUND")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AppLanguage {
+    #[serde(rename = "en")]
+    En,
+    #[serde(rename = "zh-Hans")]
+    ZhHans,
+}
+
+impl AppLanguage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::ZhHans => "zh-Hans",
+        }
+    }
+
+    pub fn parse(raw: Option<&str>) -> Option<Self> {
+        let trimmed = raw?.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("zh") {
+            return Some(Self::ZhHans);
+        }
+        if lower.starts_with("en") {
+            return Some(Self::En);
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppAppearance {
+    System,
+    Light,
+    Dark,
+}
+
+impl AppAppearance {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn parse(raw: Option<&str>) -> Option<Self> {
+        match raw?.trim().to_ascii_lowercase().as_str() {
+            "system" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+
+    pub fn effective_theme(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::System => {
+                // Detect macOS system dark mode via `defaults read -g AppleInterfaceStyle`
+                let is_dark = std::process::Command::new("/usr/bin/defaults")
+                    .args(["read", "-g", "AppleInterfaceStyle"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .trim()
+                            .eq_ignore_ascii_case("Dark")
+                    })
+                    .unwrap_or(true);
+                if is_dark { "dark" } else { "light" }
+            }
+        }
+    }
+}
+
+pub struct PreferencesStore {
+    path: PathBuf,
+}
+
+impl PreferencesStore {
+    pub const KEY_LANGUAGE: &'static str = "tether.language";
+    pub const KEY_APPEARANCE: &'static str = "tether.appearance";
+    pub const KEY_ONBOARDING_COMPLETED: &'static str = "tether.onboarding_completed";
+
+    pub fn from_env(env: &HashMap<String, String>) -> Self {
+        let home = env
+            .get("TETHER_HOME")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| env.get("HOME").filter(|s| !s.trim().is_empty()))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let path = home.join("Library/Application Support/Tether/preferences.json");
+        Self { path }
+    }
+
+    pub fn read_string(&self, key: &str) -> Option<String> {
+        let data = fs::read(&self.path).ok()?;
+        let map: HashMap<String, String> = serde_json::from_slice(&data).ok()?;
+        map.get(key).cloned()
+    }
+
+    pub fn write_string(&self, key: &str, value: &str) {
+        let mut map: HashMap<String, String> = fs::read(&self.path)
+            .ok()
+            .and_then(|d| serde_json::from_slice(&d).ok())
+            .unwrap_or_default();
+        map.insert(key.to_string(), value.to_string());
+        if let Some(parent) = self.path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&map) {
+            let _ = fs::write(&self.path, bytes);
+        }
+    }
+
+    pub fn resolve_initial_language(&self, env: &HashMap<String, String>) -> AppLanguage {
+        if let Some(l) = AppLanguage::parse(env.get("TETHER_LANG").map(String::as_str)) {
+            return l;
+        }
+        if let Some(l) = AppLanguage::parse(self.read_string(Self::KEY_LANGUAGE).as_deref()) {
+            return l;
+        }
+        if let Some(l) = AppLanguage::parse(env.get("TETHER_DEFAULT_LANG").map(String::as_str)) {
+            return l;
+        }
+        if env.get("TETHER_E2E_ISOLATED").map(String::as_str) == Some("1") {
+            return AppLanguage::En;
+        }
+        if let Some(lang_env) = env.get("LANG").map(String::as_str) {
+            if let Some(l) = AppLanguage::parse(Some(lang_env)) {
+                return l;
+            }
+        }
+        AppLanguage::En
+    }
+
+    pub fn resolve_initial_appearance(&self, env: &HashMap<String, String>) -> AppAppearance {
+        if let Some(a) = AppAppearance::parse(env.get("TETHER_APPEARANCE").map(String::as_str)) {
+            return a;
+        }
+        if let Some(a) = AppAppearance::parse(self.read_string(Self::KEY_APPEARANCE).as_deref()) {
+            return a;
+        }
+        AppAppearance::System
+    }
+
+    pub fn resolve_onboarding_completed(&self, env: &HashMap<String, String>) -> bool {
+        if env.get("TETHER_E2E_ISOLATED").map(String::as_str) == Some("1") {
+            return true;
+        }
+        self.read_string(Self::KEY_ONBOARDING_COMPLETED)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_options_parsing_and_activation_guard() {
+        let empty = HashMap::new();
+        assert!(!LaunchOptions::suppresses_activation(&empty));
+
+        let mut env = HashMap::new();
+        env.insert("TETHER_TEST_NO_ACTIVATE".to_string(), "1".to_string());
+        assert!(LaunchOptions::suppresses_activation(&env));
+
+        let mut bg_env = HashMap::new();
+        bg_env.insert("TETHER_E2E_BACKGROUND".to_string(), "1".to_string());
+        assert!(LaunchOptions::suppresses_activation(&bg_env));
+
+        let args: Vec<String> = [
+            "Tether",
+            "--headless",
+            "--db",
+            "/tmp/a.sqlite",
+            "--socket=/tmp/a.sock",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let opts = LaunchOptions::parse(&args, &empty);
+        assert!(opts.is_headless);
+        assert_eq!(opts.db_path.as_deref(), Some("/tmp/a.sqlite"));
+        assert_eq!(opts.socket_path.as_deref(), Some("/tmp/a.sock"));
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "tether-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "tether"
+path = "src/main.rs"
+
+[dependencies]
+libc.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tether-core.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
