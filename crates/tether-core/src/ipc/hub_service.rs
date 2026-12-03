@@ -66,7 +66,7 @@ pub struct HubService {
 }
 
 impl HubService {
-    pub const PROTOCOL_VERSION: &'static str = "0.1.0";
+    pub const PROTOCOL_VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
     pub fn new(
         store: TetherStore,
