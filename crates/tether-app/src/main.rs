@@ -359,6 +359,7 @@ fn main() -> ExitCode {
             });
 
             // 1. Main window (macOS: Overlay full-bleed title bar; Windows: native decorated title bar)
+            #[allow(unused_mut)]
             let mut main_builder = WebviewWindowBuilder::new(
                 app,
                 "main",
@@ -602,14 +603,14 @@ fn main() -> ExitCode {
         }
     };
 
-    app.run(move |app_handle, event| match event {
+    app.run(move |_app_handle, event| match event {
         #[cfg(target_os = "macos")]
         tauri::RunEvent::Reopen {
             has_visible_windows,
             ..
         } => {
             if !has_visible_windows {
-                show_main_window(app_handle, suppress_activation);
+                show_main_window(_app_handle, suppress_activation);
             }
         }
         tauri::RunEvent::Exit => {

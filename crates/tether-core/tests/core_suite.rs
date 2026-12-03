@@ -2198,7 +2198,13 @@ fn test_antigravity_local_hooks_and_mcp_installer_and_discovery_source() {
     let long_host = format!("user@{}.internal.corp.example.com", "a".repeat(120));
     let ctl = ssh_control_socket_path(&long_host);
     let ctl_str = ctl.to_string_lossy();
+    #[cfg(unix)]
     assert!(ctl_str.len() < 64, "control path too long: {}", ctl_str);
+    #[cfg(windows)]
+    {
+        let fname = ctl.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        assert!(fname.len() < 40, "control filename too long: {}", ctl_str);
+    }
 }
 
 // MARK: - 21. Task Milestones (V6 Migration, MCP Write/Append/Edit, Multi-Task Guard & Context Prompt)
