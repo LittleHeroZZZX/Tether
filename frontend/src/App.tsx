@@ -43,6 +43,7 @@ import { QuickAddSurface, QuickInboxPopover } from './components/PopoverAndQuick
 import { CmdJumpTipToast } from './components/CmdJumpTipToast';
 import { useCmdPressed } from './hooks/useCmdPressed';
 import { useCmdJumpTip } from './hooks/useCmdJumpTip';
+import { setRuntimePlatform } from './utils/platform';
 import { EASE_SWIFT } from './motion';
 
 function readStoredWidth(key: string, fallback: number, min: number, max: number): number {
@@ -396,6 +397,7 @@ export const App: React.FC = () => {
   };
 
   const applyState = (next: AppStatePayload) => {
+    setRuntimePlatform(next.platform);
     setState(next);
     if (!onboardingCheckedRef.current && next.onboarding_completed === false) {
       onboardingCheckedRef.current = true;
@@ -929,6 +931,9 @@ export const App: React.FC = () => {
                     if (res.state) applyState(res.state);
                     return res;
                   })
+                }
+                onToggleAiNotificationSummary={(enabled) =>
+                  void tetherBridge.setAiNotificationSummary(enabled).then(applyState)
                 }
                 onRefreshHooks={() => void tetherBridge.refreshCodexHooksStatus().then(applyState)}
                 onInstallHooks={() => void tetherBridge.installCodexHooks().then(applyState)}

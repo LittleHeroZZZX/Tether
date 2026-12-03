@@ -33,6 +33,7 @@ import { statusLabel, t } from '../i18n';
 import { resolveProjectColor, TetherLogo } from './Badges';
 import { tetherBridge } from '../bridge';
 import { isImeComposingEvent } from '../utils/ime';
+import { isMacPlatform, quickAddShortcutLabel } from '../utils/platform';
 import { SPRING_PILL } from '../motion';
 
 export const ALL_SIDEBAR_STATUS_ORDER: TaskStatus[] = [
@@ -277,13 +278,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
       style={{ width: 'var(--sidebar-w, 248px)' }}
       className="flex h-full shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-rail)]"
     >
-      {/* Top 48px drag bar leaving clean 78px safe zone for macOS traffic lights */}
+      {/* Top 48px header: on macOS leave 78px safe zone for traffic lights; on Windows native titlebar sits above */}
       <div
         onMouseDown={(e) => {
+          if (!isMacPlatform(state.platform)) return;
           if ((e.target as HTMLElement).closest('button')) return;
           void tetherBridge.startWindowDrag();
         }}
-        className="flex h-[48px] shrink-0 items-center justify-between border-b border-[var(--border-subtle)] pl-[78px] pr-3"
+        className={`flex h-[48px] shrink-0 items-center justify-between border-b border-[var(--border-subtle)] pr-3 ${
+          isMacPlatform(state.platform) ? 'pl-[78px]' : 'pl-3.5'
+        }`}
       >
         <div className="flex min-w-0 items-center gap-2">
           <TetherLogo size={18} />
@@ -295,7 +299,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           whileTap={{ scale: 0.94 }}
           type="button"
           onClick={onOpenQuickAdd}
-          title={`${t(lang, 'nav.quick_add')} (⌘⇧Space)`}
+          title={`${t(lang, 'nav.quick_add')} (${quickAddShortcutLabel(state.platform)})`}
           className="flex h-6.5 w-6.5 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] shadow-2xs transition hover:border-[var(--accent-border)] hover:text-[var(--accent-fg)]"
         >
           <Plus className="h-3.5 w-3.5" />

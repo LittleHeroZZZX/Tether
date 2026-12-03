@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
@@ -528,9 +529,12 @@ fn test_codex_hooks_installer_backup_merge_and_idempotency() {
     let backup_path = res.backup_path.expect("backup must be created");
     assert_eq!(fs::read_to_string(&backup_path).unwrap(), original);
 
-    // Verify 0600 permissions
-    let mode = fs::metadata(&hooks_path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    // Verify 0600 permissions on Unix
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&hooks_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 
     // Verify existing non-Tether hook preserved AND status fully installed
     let updated: serde_json::Value =
@@ -578,9 +582,12 @@ async fn test_uds_ipc_lifecycle_permissions_and_concurrency() {
     );
     server.start().unwrap();
 
-    // Check 0600 socket permissions
-    let mode = fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    // Check 0600 socket permissions on Unix
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 
     // Second server on same live socket rejected
     let server2 = IpcServer::new(
@@ -1882,6 +1889,7 @@ fn test_migration_v5_backfills_bindings_and_enables_blocked_state() {
 
 // MARK: - 19. Remote Python Bridge (Hook + MCP) End-to-End over Real Unix Socket
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_remote_bridge_python_hook_and_mcp_e2e_over_unix_socket() {
     use std::process::Stdio;
@@ -2412,4 +2420,381 @@ async fn test_task_milestones_migration_mcp_and_report_status() {
     let cleared = store.get_task("t-v6-2").unwrap().unwrap();
     assert_eq!(cleared.milestones, "");
     assert_eq!(cleared.milestones_updated_at, None);
+}
+
+#[tokio::test]
+async fn test_notification_human_readable_formatting_and_xml_sanitization() {
+    let mut rule = HandoffRule::new(HandoffScope::Global, None, HandoffTrigger::OnTurnDone);
+    rule.actions = vec![HandoffAction::Notify {
+        mode: NotifyMode::Banner,
+        sound: false,
+    }];
+    rule.conditions = HandoffConditions::new(false, false);
+
+    // 1. Unbound remote SSH session in generic /workspace with raw botmux XML hint
+    let mut sess = AgentSession::new(AgentType::Antigravity, "conv-botmux-1");
+    sess.ssh_host = Some("byted-dev-l40s-container".to_string());
+    sess.workspace_path = Some("/workspace".to_string());
+    sess.last_hint = "<session_id>fae4c484-2e02-46b5-9e55-36366c8d142b</session_id>\n\n<botmux_reminder>规则</botmux_reminder>\n\n<user_message>\n这个实验配置跨机房调度 https://libra-sg.tiktok-row.net/libra/flight/72573504/report/main @鲁班零号\n</user_mes".to_string();
+
+    let notif = Arc::new(InMemoryNotificationDispatcher::new(true));
+    let exec = HandoffExecutor::new(
+        notif.clone(),
+        Arc::new(RecordingUrlOpener::new(true)),
+        Arc::new(RecordingSessionFocuser::new(true)),
+        Arc::new(FixedEnvironmentMonitor::default()),
+    );
+    let res = exec
+        .execute(
+            &[HandoffTrigger::OnTurnDone],
+            HandoffContext {
+                project: None,
+                task: None,
+                session: Some(sess),
+                sibling_sessions: Vec::new(),
+                environment: HandoffEnvironment::default(),
+            },
+            None,
+            &[rule.clone()],
+            Some("evt-botmux"),
+        )
+        .await;
+    let payload = res.dispatched_notification.expect("notification dispatched");
+    assert_eq!(payload.title, "本轮完成 · byted-dev-l40s-container");
+    assert_eq!(payload.subtitle.as_deref(), Some("Antigravity · /workspace"));
+    assert_eq!(
+        payload.body,
+        "这个实验配置跨机房调度 https://libra-sg.tiktok-row.net/libra/flight/72573504/report/main @鲁班零号"
+    );
+    assert!(!payload.body.contains("<session_id>"));
+
+    // 2. Named repo workspace + Markdown AI reply gets cleanly formatted
+    let mut sess2 = AgentSession::new(AgentType::Antigravity, "conv-repo-1");
+    sess2.ssh_host = Some("byted-dev-l40s-container".to_string());
+    sess2.workspace_path = Some("/workspace/repos/live_ttp_gr".to_string());
+    sess2.last_hint = "**已修复放量卡住问题**\n\n### 关键结论\n- 已更新 [配置文档](https://example.com/doc)".to_string();
+    let res2 = exec
+        .execute(
+            &[HandoffTrigger::OnTurnDone],
+            HandoffContext {
+                project: None,
+                task: None,
+                session: Some(sess2),
+                sibling_sessions: Vec::new(),
+                environment: HandoffEnvironment::default(),
+            },
+            None,
+            &[rule],
+            Some("evt-repo"),
+        )
+        .await;
+    let payload2 = res2.dispatched_notification.expect("notification dispatched");
+    assert_eq!(payload2.title, "本轮完成 · live_ttp_gr");
+    assert_eq!(
+        payload2.subtitle.as_deref(),
+        Some("Antigravity (SSH: byted-dev-l40s-container)")
+    );
+    assert_eq!(payload2.body, "已修复放量卡住问题\n关键结论\n• 已更新 配置文档");
+}
+
+#[tokio::test]
+async fn test_ai_notification_summary_toggle_mcp_flow_and_trailing_stop_dedupe() {
+    let store = TetherStore::open(Some(":memory:")).unwrap();
+    let notif = Arc::new(InMemoryNotificationDispatcher::new(true));
+    let exec = Arc::new(HandoffExecutor::new(
+        notif.clone(),
+        Arc::new(RecordingUrlOpener::new(true)),
+        Arc::new(RecordingSessionFocuser::new(true)),
+        Arc::new(FixedEnvironmentMonitor::default()),
+    ));
+    // Enable global OnTurnDone notification without background/DND suppression for test determinism
+    let mut turn_rule = HandoffRule::new(HandoffScope::Global, None, HandoffTrigger::OnTurnDone);
+    turn_rule.actions = vec![HandoffAction::Notify {
+        mode: NotifyMode::Banner,
+        sound: false,
+    }];
+    turn_rule.conditions = HandoffConditions::new(false, false);
+    store.upsert_rule(&turn_rule).unwrap();
+
+    let hub = HubService::new(store.clone(), exec, Arc::new(AdapterHub::default()), None);
+
+    // Default toggle is enabled (true)
+    assert!(store.is_ai_notification_summary_enabled());
+
+    // 1. Unbound Antigravity PreInvocation injects notification summary prompt once, then deduplicates
+    let pre1 = hub
+        .handle(IpcRequest::new(
+            "ingest_hook_event",
+            serde_json::json!({
+                "agent_type": "antigravity",
+                "event_name": "PreInvocation",
+                "external_session_id": "conv-ai-sum-1",
+                "ssh_host": "byted-dev-l40s-container",
+                "cwd": "/workspace"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        ))
+        .await;
+    assert!(pre1.ok);
+    let ctx1 = &pre1.result.as_ref().unwrap()["tether_context"];
+    assert_eq!(ctx1["should_inject"], true);
+    assert!(ctx1["context_prompt"]
+        .as_str()
+        .unwrap()
+        .contains("tether_report_status"));
+
+    let pre2 = hub
+        .handle(IpcRequest::new(
+            "ingest_hook_event",
+            serde_json::json!({
+                "agent_type": "antigravity",
+                "event_name": "PreInvocation",
+                "external_session_id": "conv-ai-sum-1"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        ))
+        .await;
+    assert!(pre2.ok);
+    assert_eq!(pre2.result.as_ref().unwrap()["tether_context"]["should_inject"], false);
+
+    // 2. AI reports concise summary + short topic label via MCP before finishing
+    let rep = hub
+        .handle(IpcRequest::new(
+            "mcp_report_status",
+            serde_json::json!({
+                "external_session_id": "conv-ai-sum-1",
+                "agent_type": "antigravity",
+                "state": "turn_done",
+                "label": "实验 72573504 跨机房调度",
+                "hint": "已定位未放量原因：缺少 sg->us 目标机房路由配额，已给出修复配置"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        ))
+        .await;
+    assert!(rep.ok);
+    hub.drain_pending_handoffs().await;
+
+    let dispatched = notif.take_dispatched();
+    assert_eq!(dispatched.len(), 1);
+    assert_eq!(dispatched[0].title, "本轮完成 · 实验 72573504 跨机房调度");
+    assert_eq!(
+        dispatched[0].subtitle.as_deref(),
+        Some("Antigravity (SSH: byted-dev-l40s-container)")
+    );
+    assert_eq!(
+        dispatched[0].body,
+        "已定位未放量原因：缺少 sg->us 目标机房路由配额，已给出修复配置"
+    );
+
+    // 3. Trailing passive Stop hook MUST NOT overwrite the AI summary or fire a duplicate notification
+    let stop_hook = hub
+        .handle(IpcRequest::new(
+            "ingest_hook_event",
+            serde_json::json!({
+                "agent_type": "antigravity",
+                "event_name": "Stop",
+                "external_session_id": "conv-ai-sum-1",
+                "hint": "<session_id>raw-xml</session_id><user_message>原始用户提问</user_message>"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        ))
+        .await;
+    assert!(stop_hook.ok);
+    hub.drain_pending_handoffs().await;
+    let after_stop = notif.take_dispatched();
+    assert_eq!(
+        after_stop.len(),
+        1,
+        "Stop hook after MCP report must not duplicate notification; stop_hook={:?}, after_stop={:?}",
+        stop_hook,
+        after_stop
+    );
+    let sess = store
+        .get_session_by_external(AgentType::Antigravity, "conv-ai-sum-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        sess.last_hint,
+        "已定位未放量原因：缺少 sg->us 目标机房路由配额，已给出修复配置"
+    );
+
+    // 4. Disabling toggle via IPC suppresses unbound context injection
+    let toggle_off = hub
+        .handle(IpcRequest::new(
+            "set_app_settings",
+            serde_json::json!({ "ai_notification_summary": false })
+                .as_object()
+                .unwrap()
+                .clone(),
+        ))
+        .await;
+    assert!(toggle_off.ok);
+    assert_eq!(toggle_off.result.as_ref().unwrap()["ai_notification_summary"], false);
+    assert!(!store.is_ai_notification_summary_enabled());
+
+    let pre_off = hub
+        .handle(IpcRequest::new(
+            "ingest_hook_event",
+            serde_json::json!({
+                "agent_type": "antigravity",
+                "event_name": "PreInvocation",
+                "external_session_id": "conv-ai-sum-2"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        ))
+        .await;
+    assert!(pre_off.ok);
+    assert_eq!(pre_off.result.as_ref().unwrap()["tether_context"]["should_inject"], false);
+}
+
+#[test]
+fn test_moving_task_project_cascades_subtasks_and_cleans_up_reminders_without_duplicating() {
+    let store = TetherStore::open(Some(":memory:")).unwrap();
+    let hub = HubService::with_defaults(store.clone());
+
+    let proj_a = store.create_project(&Project::new("SourceProject")).unwrap();
+    let proj_b = store.create_project(&Project::new("TargetProject")).unwrap();
+
+    let mock_backend = Arc::new(MockRemindersBackend::default());
+    *mock_backend.auth.lock().unwrap() = RemindersAuthStatus::Authorized;
+    mock_backend.lists.lock().unwrap().push(ReminderListInfo {
+        id: "list-a".to_string(),
+        title: "SourceList".to_string(),
+        color: String::new(),
+    });
+    mock_backend.lists.lock().unwrap().push(ReminderListInfo {
+        id: "list-b".to_string(),
+        title: "TargetList".to_string(),
+        color: String::new(),
+    });
+
+    let sync = RemindersSyncService::new(mock_backend.clone());
+    store
+        .upsert_reminders_mapping(&RemindersProjectMapping {
+            project_id: proj_a.id.clone(),
+            reminder_list_id: "list-a".to_string(),
+            reminder_list_name: "SourceList".to_string(),
+            enabled: true,
+            last_synced_at: None,
+        })
+        .unwrap();
+    store
+        .upsert_reminders_mapping(&RemindersProjectMapping {
+            project_id: proj_b.id.clone(),
+            reminder_list_id: "list-b".to_string(),
+            reminder_list_name: "TargetList".to_string(),
+            enabled: true,
+            last_synced_at: None,
+        })
+        .unwrap();
+
+    // Seed parent + subtask in Project A
+    let mut parent = TodoTask::new("Move Me Across Projects");
+    parent.project_id = Some(proj_a.id.clone());
+    let parent = store.create_task(&parent).unwrap();
+
+    let mut child = TodoTask::new("Child Subtask");
+    child.project_id = Some(proj_a.id.clone());
+    child.parent_task_id = Some(parent.id.clone());
+    let child = store.create_task(&child).unwrap();
+
+    // Initial sync pushes both tasks to List A
+    let r1 = sync.sync_all(&hub);
+    assert_eq!(r1.pushed_to_reminders, 2);
+    assert_eq!(mock_backend.fetch_reminders("list-a").unwrap().len(), 2);
+    assert_eq!(mock_backend.fetch_reminders("list-b").unwrap().len(), 0);
+
+    // Move parent task from Project A -> Project B
+    let mut moved_parent = store.get_task(&parent.id).unwrap().unwrap();
+    moved_parent.project_id = Some(proj_b.id.clone());
+    store.update_task(&moved_parent).unwrap();
+
+    // Verify subtask cascaded to Project B and Project A now has 0 tasks
+    assert_eq!(
+        store.list_tasks(Some(&proj_a.id), false, None, true).unwrap().len(),
+        0
+    );
+    assert_eq!(
+        store.list_tasks(Some(&proj_b.id), false, None, true).unwrap().len(),
+        2
+    );
+    assert_eq!(
+        store.get_task(&child.id).unwrap().unwrap().project_id.as_deref(),
+        Some(proj_b.id.as_str())
+    );
+
+    // Run full Reminders sync: List A must delete stale reminders and NEVER re-import duplicates into Project A!
+    let r2 = sync.sync_all(&hub);
+    assert!(r2.errors.is_empty(), "sync errors: {:?}", r2.errors);
+    assert_eq!(
+        store.list_tasks(Some(&proj_a.id), false, None, true).unwrap().len(),
+        0,
+        "Source project must stay at 0 tasks (no ghost re-import from Reminders)"
+    );
+    assert_eq!(
+        store.list_tasks(Some(&proj_b.id), false, None, true).unwrap().len(),
+        2,
+        "Target project must have exactly the 2 moved tasks"
+    );
+    assert_eq!(
+        mock_backend.fetch_reminders("list-a").unwrap().len(),
+        0,
+        "Stale reminders must be removed from source Reminders list"
+    );
+    assert_eq!(
+        mock_backend.fetch_reminders("list-b").unwrap().len(),
+        2,
+        "Moved tasks must be pushed to target Reminders list"
+    );
+}
+
+#[test]
+fn windows_cross_platform_helpers_pipe_paths_and_hooks() {
+    use tether_core::adapters::{expand_tilde, home_directory};
+
+    // 1. Deterministic Windows Named Pipe naming (case- & slash-normalized)
+    let p1 = SocketPathResolver::windows_pipe_name(r"C:\Users\Alice\AppData\Roaming\Tether\tether.sock");
+    let p2 = SocketPathResolver::windows_pipe_name("c:/users/alice/appdata/roaming/tether/tether.sock");
+    assert_eq!(p1, p2);
+    assert!(p1.starts_with(r"\\.\pipe\tether-"));
+    assert_eq!(
+        SocketPathResolver::windows_pipe_name(r"\\.\pipe\custom-tether"),
+        r"\\.\pipe\custom-tether"
+    );
+
+    // 2. USERPROFILE & HOMEDRIVE/HOMEPATH fallback + ~\ expansion
+    let mut win_env = HashMap::new();
+    win_env.insert("USERPROFILE".to_string(), r"C:\Users\Alice".to_string());
+    assert_eq!(
+        home_directory(&win_env).to_string_lossy(),
+        r"C:\Users\Alice"
+    );
+    let expanded = expand_tilde(r"~\.codex\hooks.json", &win_env);
+    assert!(expanded.contains("Alice") && expanded.ends_with(r".codex\hooks.json"));
+
+    let mut drive_env = HashMap::new();
+    drive_env.insert("HOMEDRIVE".to_string(), "D:".to_string());
+    drive_env.insert("HOMEPATH".to_string(), r"\Users\Bob".to_string());
+    assert_eq!(
+        home_directory(&drive_env).to_string_lossy(),
+        r"D:\Users\Bob"
+    );
+
+    // 3. Codex hook command matcher recognizes Windows paths & .exe suffix
+    assert!(CodexHooksInstaller::is_tether_hook_command(
+        r#""C:\Users\Alice\AppData\Local\Tether\tether.exe" hook --agent codex --event Stop"#
+    ));
+    assert!(CodexHooksInstaller::is_tether_hook_command(
+        r"tether.exe hook --agent=codex --event SessionStart"
+    ));
 }

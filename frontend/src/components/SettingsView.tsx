@@ -28,6 +28,7 @@ import {
   Unlink,
   X,
 } from 'lucide-react';
+import { isMacPlatform, modKeyLabel, quickAddShortcutLabel } from '../utils/platform';
 import type {
   AgentType,
   AppAppearance,
@@ -81,6 +82,7 @@ interface SettingsViewProps {
   onRequestNotificationPermission: () => void;
   onCheckPermissions: () => void;
   onSendTestNotification: () => Promise<{ ok: boolean; auth_status?: string; error?: string | null }>;
+  onToggleAiNotificationSummary: (enabled: boolean) => void;
   onRefreshHooks: () => void;
   onInstallHooks: () => void;
   onRefreshAntigravityHooks: () => void;
@@ -133,6 +135,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onRequestNotificationPermission,
   onCheckPermissions,
   onSendTestNotification,
+  onToggleAiNotificationSummary,
   onRefreshHooks,
   onInstallHooks,
   onRefreshAntigravityHooks,
@@ -239,10 +242,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   }, [tab, state.codex_hooks_status, state.antigravity_hooks_status, onRefreshHooks, onRefreshAntigravityHooks]);
 
+  const isMac = isMacPlatform(state.platform);
+  const modKey = modKeyLabel(state.platform);
+
+  useEffect(() => {
+    if (!isMac && tab === 'reminders') {
+      setTab('general');
+    }
+  }, [isMac, tab]);
+
   const tabs: Array<{ id: SettingsTab; label: string; icon: React.ReactNode }> = [
     { id: 'general', label: t(lang, 'settings.tab.general'), icon: <Settings className="h-3.5 w-3.5" /> },
     { id: 'targets', label: t(lang, 'settings.tab.targets'), icon: <FolderGit2 className="h-3.5 w-3.5" /> },
-    { id: 'reminders', label: t(lang, 'settings.tab.reminders'), icon: <ListChecks className="h-3.5 w-3.5" /> },
+    ...(isMac
+      ? [{ id: 'reminders' as SettingsTab, label: t(lang, 'settings.tab.reminders'), icon: <ListChecks className="h-3.5 w-3.5" /> }]
+      : []),
     { id: 'rules', label: t(lang, 'settings.tab.rules'), icon: <BellRing className="h-3.5 w-3.5" /> },
     { id: 'hooks', label: t(lang, 'settings.tab.hooks'), icon: <Terminal className="h-3.5 w-3.5" /> },
   ];
@@ -261,6 +275,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* Header */}
       <header
         onMouseDown={(e) => {
+          if (!isMac) return;
           if ((e.target as HTMLElement).closest('button')) return;
           void tetherBridge.startWindowDrag();
         }}
@@ -457,9 +472,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </h2>
                 <div className="mt-3 divide-y divide-[var(--border-subtle)]">
                   {[
-                    { label: t(lang, 'settings.shortcut.quick_add'), keys: '⌘ ⇧ Space' },
-                    { label: t(lang, 'settings.shortcut.new_task'), keys: '⌘ N' },
-                    { label: t(lang, 'settings.shortcut.search'), keys: '⌘ F' },
+                    { label: t(lang, 'settings.shortcut.quick_add'), keys: quickAddShortcutLabel(state.platform) },
+                    { label: t(lang, 'settings.shortcut.new_task'), keys: `${modKey} N` },
+                    { label: t(lang, 'settings.shortcut.search'), keys: `${modKey} F` },
                   ].map((item) => (
                     <div key={item.label} className="flex items-center justify-between py-2.5">
                       <span className="text-[13px] text-[var(--text-secondary)]">{item.label}</span>
@@ -1688,6 +1703,58 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </p>
                 )}
               </div>
+
+              {/* 1.5 AI Notification Summary (MCP) Toggle */}
+              {(() => {
+                const aiSummaryEnabled = state.ai_notification_summary ?? true;
+                return (
+                  <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+                    <div className="flex items-start justify-between gap-4">
+                      <div className="flex items-start gap-3">
+                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)]">
+                          <Sparkles className="h-4 w-4" />
+                        </div>
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
+                              {t(lang, 'settings.rules.ai_summary.title')}
+                            </h2>
+                            <span
+                              className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10.5px] font-semibold ${
+                                aiSummaryEnabled
+                                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                  : 'bg-[var(--bg-elevated)] text-[var(--text-muted)]'
+                              }`}
+                            >
+                              {t(lang, aiSummaryEnabled ? 'settings.rules.ai_summary.on' : 'settings.rules.ai_summary.off')}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-muted)]">
+                            {t(lang, 'settings.rules.ai_summary.desc')}
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={aiSummaryEnabled}
+                        onClick={() => onToggleAiNotificationSummary(!aiSummaryEnabled)}
+                        className={`relative mt-1 inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
+                          aiSummaryEnabled
+                            ? 'border-transparent bg-[var(--accent)]'
+                            : 'border-[var(--border-strong)] bg-[var(--bg-elevated)]'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-4.5 w-4.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                            aiSummaryEnabled ? 'translate-x-5.5' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* 2. Global Notification Trigger Timings Matrix */}
               <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-3">

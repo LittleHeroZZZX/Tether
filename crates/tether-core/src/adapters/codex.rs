@@ -10,7 +10,6 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use url::Url;
@@ -57,27 +56,55 @@ impl CodexConfig {
     }
 
     fn resolve_default_codex_executable(env: &HashMap<String, String>) -> Option<String> {
-        let is_exe = |p: &Path| {
-            fs::metadata(p)
-                .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-                .unwrap_or(false)
-        };
-        if let Some(path_env) = env.get("PATH") {
-            for dir in path_env.split(':') {
-                let cand = Path::new(dir).join("codex");
-                if is_exe(&cand) {
-                    return Some(cand.to_string_lossy().to_string());
+        let path_env = env.get("PATH").or_else(|| env.get("Path"));
+        if let Some(path_env) = path_env {
+            #[cfg(windows)]
+            let names = ["codex.exe", "codex.cmd", "codex.bat", "codex"];
+            #[cfg(not(windows))]
+            let names = ["codex"];
+
+            for dir in std::env::split_paths(path_env) {
+                for name in names {
+                    let cand = dir.join(name);
+                    if is_executable_file(&cand) {
+                        return Some(cand.to_string_lossy().to_string());
+                    }
                 }
             }
         }
-        let fallbacks = [
-            "/opt/homebrew/bin/codex",
-            "/usr/local/bin/codex",
-            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
-        ];
-        for p in fallbacks {
-            if is_exe(Path::new(p)) {
-                return Some(p.to_string());
+        #[cfg(target_os = "macos")]
+        {
+            let fallbacks = [
+                "/opt/homebrew/bin/codex",
+                "/usr/local/bin/codex",
+                "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+            ];
+            for p in fallbacks {
+                if is_executable_file(Path::new(p)) {
+                    return Some(p.to_string());
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let mut fallbacks: Vec<PathBuf> = Vec::new();
+            if let Some(appdata) = env.get("APPDATA").filter(|s| !s.trim().is_empty()) {
+                fallbacks.push(PathBuf::from(appdata).join("npm").join("codex.cmd"));
+                fallbacks.push(PathBuf::from(appdata).join("npm").join("codex.exe"));
+            }
+            if let Some(local) = env.get("LOCALAPPDATA").filter(|s| !s.trim().is_empty()) {
+                fallbacks.push(
+                    PathBuf::from(local)
+                        .join("Programs")
+                        .join("Codex")
+                        .join("codex.exe"),
+                );
+            }
+            fallbacks.push(home_directory(env).join(".cargo").join("bin").join("codex.exe"));
+            for p in &fallbacks {
+                if is_executable_file(p) {
+                    return Some(p.to_string_lossy().to_string());
+                }
             }
         }
         None

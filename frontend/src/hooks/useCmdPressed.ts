@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { isMacPlatform } from '../utils/platform';
 
 const CMD_HOLD_DELAY_MS = 100;
 
@@ -11,18 +12,11 @@ function isEditableElement(el: Element | null): boolean {
 }
 
 /**
- * Tracks whether the macOS Command (Meta) key is intentionally held down alone
- * for Cmd+Click quick-jump affordances.
+ * Tracks whether the primary modifier key (Command on macOS, Control on Windows/Linux)
+ * is intentionally held down alone for Mod+Click quick-jump affordances.
  *
- * Uses a brief hold threshold (100ms) so everyday Cmd+<key> chords (Cmd+C,
- * Cmd+F, Cmd+N, Cmd+Tab) never flash the board, while immediate Cmd+Click
- * still works in click handlers via `e.metaKey`.
- *
- * Automatically clears when:
- * - Meta key is released
- * - Another key is pressed with Meta (e.g. Cmd+K, Cmd+C, Cmd+Tab)
- * - Window blurs or becomes hidden (critical when jumping to another app)
- * - Pointer moves without `metaKey` held (safety net)
+ * Uses a brief hold threshold (100ms) so everyday Mod+<key> chords (Copy, Find, New)
+ * never flash the board, while immediate Mod+Click still works in click handlers.
  */
 export function useCmdPressed(): [boolean, () => void] {
   const [cmdPressed, setCmdPressed] = useState(false);
@@ -41,8 +35,12 @@ export function useCmdPressed(): [boolean, () => void] {
   }, [clearPendingTimer]);
 
   useEffect(() => {
+    const mac = isMacPlatform();
+    const targetKey = mac ? 'Meta' : 'Control';
+    const hasMod = (e: { metaKey: boolean; ctrlKey: boolean }) => (mac ? e.metaKey : e.ctrlKey);
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Meta') {
+      if (e.key === targetKey) {
         if (e.repeat) return;
         if (isEditableElement(document.activeElement)) return;
         clearPendingTimer();
@@ -54,22 +52,22 @@ export function useCmdPressed(): [boolean, () => void] {
         }, CMD_HOLD_DELAY_MS);
         return;
       }
-      // If user is executing a Cmd+<key> shortcut, cancel/exit jump preview immediately.
-      if (e.metaKey) {
+      // If user is executing a Mod+<key> shortcut, cancel/exit jump preview immediately.
+      if (hasMod(e)) {
         clearPendingTimer();
         setCmdPressed(false);
       }
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.key === 'Meta' || !e.metaKey) {
+      if (e.key === targetKey || !hasMod(e)) {
         clearPendingTimer();
         setCmdPressed(false);
       }
     };
 
     const onPointerMove = (e: PointerEvent) => {
-      if (!e.metaKey) {
+      if (!hasMod(e)) {
         setCmdPressed((prev) => (prev ? false : prev));
       }
     };

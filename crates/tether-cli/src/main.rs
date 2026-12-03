@@ -28,8 +28,12 @@ fn run_cli(argv: &[String]) -> u8 {
         .and_then(|s| Path::new(s).file_name())
         .and_then(|n| n.to_str())
         .unwrap_or("tether");
+    let program_stem = program_name
+        .strip_suffix(".exe")
+        .or_else(|| program_name.strip_suffix(".EXE"))
+        .unwrap_or(program_name);
 
-    if program_name == "tether-mcp" {
+    if program_stem.eq_ignore_ascii_case("tether-mcp") {
         McpServer::default().run_stdio();
         return EXIT_OK;
     }
@@ -172,7 +176,7 @@ fn run_hook(args: &[String]) -> u8 {
 
     let mut params = Map::new();
     params.insert("agent_type".to_string(), Value::String(agent_flag.to_ascii_lowercase()));
-    params.insert("event_name".to_string(), Value::String(event_name));
+    params.insert("event_name".to_string(), Value::String(event_name.clone()));
     params.insert(
         "external_session_id".to_string(),
         Value::String(external_session_id),
@@ -198,12 +202,27 @@ fn run_hook(args: &[String]) -> u8 {
     ]) {
         params.insert("ssh_host".to_string(), Value::String(ssh_host));
     }
-    if let Some(last_msg) = first_non_empty(&[
+    let is_stop_event = event_name.eq_ignore_ascii_case("stop")
+        || event_name.eq_ignore_ascii_case("turn_done");
+    let mut last_msg = first_non_empty(&[
         obj.get("last_assistant_message").and_then(Value::as_str),
         obj.get("turn_done_output_text").and_then(Value::as_str),
         obj.get("message").and_then(Value::as_str),
-    ]) {
-        params.insert("last_assistant_message".to_string(), Value::String(last_msg));
+    ]);
+    if last_msg.is_none()
+        && is_antigravity
+        && is_stop_event
+        && deadline.saturating_duration_since(Instant::now()) > Duration::from_millis(60)
+    {
+        if let Some(tp) = first_non_empty(&[
+            obj.get("transcriptPath").and_then(Value::as_str),
+            obj.get("transcript_path").and_then(Value::as_str),
+        ]) {
+            last_msg = extract_last_assistant_reply_from_transcript(&tp);
+        }
+    }
+    if let Some(ref msg) = last_msg {
+        params.insert("last_assistant_message".to_string(), Value::String(msg.clone()));
     }
 
     let tool_name = first_non_empty(&[
@@ -213,13 +232,24 @@ fn run_hook(args: &[String]) -> u8 {
             .and_then(|tc| tc.get("name"))
             .and_then(Value::as_str),
     ]);
-    let explicit_hint = first_non_empty(&[
-        agy_error.as_deref(),
-        obj.get("hint").and_then(Value::as_str),
-        obj.get("notification_type").and_then(Value::as_str),
-        obj.get("title").and_then(Value::as_str),
-        obj.get("lastUserInput").and_then(Value::as_str),
-    ]);
+    let explicit_hint = if is_stop_event {
+        first_non_empty(&[
+            agy_error.as_deref(),
+            obj.get("hint").and_then(Value::as_str),
+            last_msg.as_deref(),
+            obj.get("notification_type").and_then(Value::as_str),
+            obj.get("title").and_then(Value::as_str),
+            obj.get("lastUserInput").and_then(Value::as_str),
+        ])
+    } else {
+        first_non_empty(&[
+            agy_error.as_deref(),
+            obj.get("hint").and_then(Value::as_str),
+            obj.get("notification_type").and_then(Value::as_str),
+            obj.get("title").and_then(Value::as_str),
+            obj.get("lastUserInput").and_then(Value::as_str),
+        ])
+    };
     if let Some(h) = explicit_hint {
         params.insert("hint".to_string(), Value::String(h));
     } else if let Some(tn) = tool_name {
@@ -300,6 +330,72 @@ fn run_hook(args: &[String]) -> u8 {
     finish_hook()
 }
 
+fn extract_last_assistant_reply_from_transcript(transcript_path: &str) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_TAIL_BYTES: u64 = 131_072;
+    const MAX_REPLY_CHARS: usize = 16_384;
+
+    let path = Path::new(transcript_path);
+    let mut candidates = Vec::new();
+    if path.file_name().and_then(|n| n.to_str()) == Some("transcript_full.jsonl") {
+        let compact = path.with_file_name("transcript.jsonl");
+        if compact.exists() {
+            candidates.push(compact);
+        }
+    }
+    candidates.push(path.to_path_buf());
+
+    for cand in candidates {
+        let Ok(mut file) = std::fs::File::open(&cand) else {
+            continue;
+        };
+        let Ok(meta) = file.metadata() else {
+            continue;
+        };
+        let len = meta.len();
+        let start = len.saturating_sub(MAX_TAIL_BYTES);
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            continue;
+        }
+        let mut buf = Vec::with_capacity((len - start) as usize);
+        if file.read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&buf);
+        for line in text.lines().rev() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('{') {
+                continue;
+            }
+            let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let step_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+            if step_type == "USER_INPUT" {
+                // Stop scanning so we never return an older turn's reply
+                return None;
+            }
+            let is_assistant = step_type == "PLANNER_RESPONSE"
+                || obj
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| r.eq_ignore_ascii_case("assistant"));
+            if is_assistant {
+                if let Some(content) = obj
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(content.chars().take(MAX_REPLY_CHARS).collect());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
 fn read_bounded_stdin(max_wait_ms: u64, max_bytes: usize) -> Vec<u8> {
     if unsafe { libc::isatty(libc::STDIN_FILENO) } != 0 {
         return Vec::new();
@@ -367,6 +463,77 @@ fn read_bounded_stdin(max_wait_ms: u64, max_bytes: usize) -> Vec<u8> {
         }
     }
     buf
+}
+
+#[cfg(windows)]
+fn read_bounded_stdin(max_wait_ms: u64, max_bytes: usize) -> Vec<u8> {
+    use std::io::Read;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileType, FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE,
+    };
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE};
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    let file_type = unsafe { GetFileType(handle) };
+    if file_type == FILE_TYPE_CHAR {
+        // Interactive console TTY — return immediately without blocking
+        return Vec::new();
+    }
+
+    if file_type == FILE_TYPE_DISK {
+        let mut buf = Vec::new();
+        let stdin = std::io::stdin();
+        let mut locked = stdin.lock().take(max_bytes as u64);
+        let _ = locked.read_to_end(&mut buf);
+        return buf;
+    }
+
+    if file_type == FILE_TYPE_PIPE {
+        let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
+        let mut buf = Vec::new();
+        let stdin = std::io::stdin();
+        let mut locked = stdin.lock();
+        let mut chunk = [0u8; 16_384];
+
+        while buf.len() < max_bytes {
+            let mut avail: u32 = 0;
+            let peek_ok = unsafe {
+                PeekNamedPipe(
+                    handle,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut avail,
+                    std::ptr::null_mut(),
+                )
+            };
+            if peek_ok == 0 {
+                // Pipe closed (ERROR_BROKEN_PIPE) or invalid
+                break;
+            }
+            if avail == 0 {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            let to_read = (avail as usize).min(chunk.len()).min(max_bytes - buf.len());
+            match locked.read(&mut chunk[..to_read]) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+        return buf;
+    }
+
+    Vec::new()
 }
 
 // MARK: - Subcommands
@@ -885,17 +1052,24 @@ fn run_daemon(args: &[String]) -> u8 {
         }
         hub.start_wild_session_polling(2.0);
 
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = async {
-                if let Some(ref mut s) = sigterm {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
+        #[cfg(unix)]
+        {
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
         }
 
         hub.stop_wild_session_polling();

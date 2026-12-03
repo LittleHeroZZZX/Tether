@@ -1,4 +1,5 @@
-use crate::adapters::types::{expand_tilde, home_directory};
+use crate::adapters::types::{default_tether_data_dir, expand_tilde};
+#[cfg(unix)]
 use crate::ipc::protocol::IpcError;
 use std::collections::HashMap;
 
@@ -24,12 +25,13 @@ impl SocketPathResolver {
         {
             return expand_tilde(env_path, env);
         }
-        home_directory(env)
-            .join("Library/Application Support/Tether/tether.sock")
+        default_tether_data_dir(env)
+            .join("tether.sock")
             .to_string_lossy()
             .to_string()
     }
 
+    #[cfg(unix)]
     pub fn make_sockaddr_un(path: &str) -> Result<libc::sockaddr_un, IpcError> {
         let bytes = path.as_bytes();
         if bytes.is_empty() || bytes.len() > Self::MAX_SUN_PATH_BYTES {
@@ -49,5 +51,21 @@ impl SocketPathResolver {
             addr.sun_path[i] = b as libc::c_char;
         }
         Ok(addr)
+    }
+
+    /// Maps a logical socket path (e.g. `%APPDATA%\Tether\tether.sock` or a custom test path)
+    /// to a deterministic Windows Named Pipe path (`\\.\pipe\tether-<fnv1a64>`).
+    pub fn windows_pipe_name(socket_path: &str) -> String {
+        let trimmed = socket_path.trim();
+        if trimmed.starts_with(r"\\.\pipe\") {
+            return trimmed.to_string();
+        }
+        let normalized = trimmed.replace('\\', "/").to_ascii_lowercase();
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for b in normalized.as_bytes() {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        format!(r"\\.\pipe\tether-{hash:016x}")
     }
 }

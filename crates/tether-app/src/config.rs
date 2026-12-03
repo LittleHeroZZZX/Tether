@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use tether_core::adapters::default_tether_data_dir;
 use tether_core::domain::TestActivationGuard;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,21 +137,75 @@ impl AppAppearance {
             Self::Light => "light",
             Self::Dark => "dark",
             Self::System => {
-                // Detect macOS system dark mode via `defaults read -g AppleInterfaceStyle`
-                let is_dark = std::process::Command::new("/usr/bin/defaults")
-                    .args(["read", "-g", "AppleInterfaceStyle"])
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| {
-                        String::from_utf8_lossy(&o.stdout)
-                            .trim()
-                            .eq_ignore_ascii_case("Dark")
-                    })
-                    .unwrap_or(true);
-                if is_dark { "dark" } else { "light" }
+                #[cfg(target_os = "macos")]
+                {
+                    // Detect macOS system dark mode via `defaults read -g AppleInterfaceStyle`
+                    let is_dark = std::process::Command::new("/usr/bin/defaults")
+                        .args(["read", "-g", "AppleInterfaceStyle"])
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| {
+                            String::from_utf8_lossy(&o.stdout)
+                                .trim()
+                                .eq_ignore_ascii_case("Dark")
+                        })
+                        .unwrap_or(true);
+                    if is_dark { "dark" } else { "light" }
+                }
+                #[cfg(windows)]
+                {
+                    if detect_windows_dark_theme() {
+                        "dark"
+                    } else {
+                        "light"
+                    }
+                }
+                #[cfg(all(not(target_os = "macos"), not(windows)))]
+                {
+                    "dark"
+                }
             }
         }
+    }
+}
+
+#[cfg(windows)]
+fn detect_windows_dark_theme() -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
+    };
+
+    let subkey: Vec<u16> = OsStr::new(
+        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+    )
+    .encode_wide()
+    .chain(Some(0))
+    .collect();
+    let value_name: Vec<u16> = OsStr::new("AppsUseLightTheme")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut data: u32 = 0;
+    let mut data_size: u32 = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            &mut data as *mut u32 as *mut core::ffi::c_void,
+            &mut data_size,
+        )
+    };
+    if status == 0 {
+        // AppsUseLightTheme == 0 means Dark Mode, 1 means Light Mode
+        data == 0
+    } else {
+        true
     }
 }
 
@@ -164,13 +219,18 @@ impl PreferencesStore {
     pub const KEY_ONBOARDING_COMPLETED: &'static str = "tether.onboarding_completed";
 
     pub fn from_env(env: &HashMap<String, String>) -> Self {
-        let home = env
-            .get("TETHER_HOME")
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| env.get("HOME").filter(|s| !s.trim().is_empty()))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
-        let path = home.join("Library/Application Support/Tether/preferences.json");
+        let path = if let Some(tether_home) = env.get("TETHER_HOME").filter(|s| !s.trim().is_empty()) {
+            #[cfg(target_os = "macos")]
+            {
+                PathBuf::from(tether_home).join("Library/Application Support/Tether/preferences.json")
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                PathBuf::from(tether_home).join("preferences.json")
+            }
+        } else {
+            default_tether_data_dir(env).join("preferences.json")
+        };
         Self { path }
     }
 

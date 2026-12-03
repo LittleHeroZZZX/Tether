@@ -2,6 +2,7 @@ use crate::domain::*;
 use crate::handoff::resolver::HandoffEnvironment;
 use crate::handoff::url_extractor::UrlExtractor;
 use async_trait::async_trait;
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -207,7 +208,7 @@ impl UrlOpener for WorkspaceUrlOpener {
         if TestActivationGuard::is_suppressed() {
             return true;
         }
-        open_url_via_macos(url).await
+        open_url_via_os(url).await
     }
 }
 
@@ -236,21 +237,64 @@ impl UrlOpener for DeepLinkUrlOpener {
         if TestActivationGuard::is_suppressed() {
             return true;
         }
-        open_url_via_macos(url).await
+        open_url_via_os(url).await
     }
 }
 
-async fn open_url_via_macos(url: &str) -> bool {
+pub async fn open_url_via_os(url: &str) -> bool {
     let url = url.to_string();
-    tokio::process::Command::new("/usr/bin/open")
-        .arg(&url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await
-        .map(|s| s.success())
-        .unwrap_or(false)
+    #[cfg(target_os = "macos")]
+    {
+        tokio::process::Command::new("/usr/bin/open")
+            .arg(&url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(windows)]
+    {
+        tokio::task::spawn_blocking(move || open_url_windows(&url))
+            .await
+            .unwrap_or(false)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        tokio::process::Command::new("xdg-open")
+            .arg(&url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+}
+
+#[cfg(windows)]
+pub fn open_url_windows(target: &str) -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let op: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+    let file: Vec<u16> = OsStr::new(target).encode_wide().chain(Some(0)).collect();
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    (rc as isize) > 32
 }
 
 #[cfg(target_os = "macos")]
@@ -366,12 +410,75 @@ mod macos_un_ffi {
     }
 }
 
+#[cfg(windows)]
+mod windows_toast {
+    use super::NotificationPayload;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use tauri_winrt_notification::{Sound, Toast};
+
+    pub type NotificationClickHandler = Arc<dyn Fn(Option<String>, Option<String>) + Send + Sync>;
+
+    static CLICK_HANDLER: OnceLock<Mutex<Option<NotificationClickHandler>>> = OnceLock::new();
+
+    pub fn init(handler: Option<NotificationClickHandler>) {
+        let cell = CLICK_HANDLER.get_or_init(|| Mutex::new(None));
+        *cell.lock().unwrap() = handler;
+    }
+
+    pub fn deliver(payload: &NotificationPayload) -> Result<(), String> {
+        let click_cb = CLICK_HANDLER
+            .get()
+            .and_then(|cell| cell.lock().ok().and_then(|g| g.clone()));
+        let task_id = payload.task_id.clone();
+        let session_id = payload.session_id.clone();
+
+        let build_toast = |app_id: &str| {
+            let mut toast = Toast::new(app_id).title(&payload.title);
+            if let Some(sub) = payload
+                .subtitle
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                toast = toast.text1(sub).text2(&payload.body);
+            } else {
+                toast = toast.text1(&payload.body);
+            }
+            if payload.sound {
+                toast = toast.sound(Some(Sound::Default));
+            } else {
+                toast = toast.sound(None);
+            }
+            if let Some(cb) = click_cb.clone() {
+                let tid = task_id.clone();
+                let sid = session_id.clone();
+                toast = toast.on_activated(move |_action| {
+                    cb(tid.clone(), sid.clone());
+                    Ok(())
+                });
+            }
+            toast
+        };
+
+        // Prefer the registered Tether AUMID (`com.tether.app` created by the NSIS installer),
+        // falling back to PowerShell's registered AUMID for unpackaged local dev builds.
+        if build_toast("com.tether.app").show().is_ok() {
+            return Ok(());
+        }
+        build_toast(Toast::POWERSHELL_APP_ID)
+            .show()
+            .map_err(|e| format!("Windows Toast delivery failed: {e}"))
+    }
+}
+
 pub fn macos_notifications_init(
     on_click: Option<std::sync::Arc<dyn Fn(Option<String>, Option<String>) + Send + Sync>>,
 ) {
     #[cfg(target_os = "macos")]
     macos_un_ffi::init(on_click);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    windows_toast::init(on_click);
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
     let _ = on_click;
 }
 
@@ -383,7 +490,11 @@ pub fn macos_notifications_auth_status() -> String {
         }
         macos_un_ffi::auth_status()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        "authorized".to_string()
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
     {
         "unsupported".to_string()
     }
@@ -397,7 +508,11 @@ pub fn macos_notifications_request_auth() -> String {
         }
         macos_un_ffi::request_auth()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        "authorized".to_string()
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
     {
         "unsupported".to_string()
     }
@@ -419,7 +534,11 @@ pub fn macos_notifications_deliver(payload: &NotificationPayload) -> Result<(), 
             payload.session_id.as_deref(),
         )
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        windows_toast::deliver(payload)
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
     {
         let _ = payload;
         Err("Unsupported platform".to_string())
@@ -431,10 +550,21 @@ pub struct MacOsNotificationDispatcher;
 
 impl MacOsNotificationDispatcher {
     pub fn is_bundled_app_process() -> bool {
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.to_str().map(|s| s.contains(".app/Contents/MacOS/")))
-            .unwrap_or(false)
+        #[cfg(target_os = "macos")]
+        {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.to_str().map(|s| s.contains(".app/Contents/MacOS/")))
+                .unwrap_or(false)
+        }
+        #[cfg(windows)]
+        {
+            true
+        }
+        #[cfg(all(not(target_os = "macos"), not(windows)))]
+        {
+            false
+        }
     }
 }
 
@@ -482,29 +612,52 @@ pub struct MacOsEnvironmentMonitor;
 
 impl MacOsEnvironmentMonitor {
     fn is_focus_mode_active() -> bool {
-        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-            return false;
-        };
-        let path = home.join("Library/DoNotDisturb/DB/Assertions.json");
-        let Ok(data) = std::fs::read(&path) else {
-            return false;
-        };
-        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&data) else {
-            return false;
-        };
-        let Some(entries) = json.get("data").and_then(|v| v.as_array()) else {
-            return false;
-        };
-        for entry in entries {
-            if entry
-                .get("storeAssertionRecords")
-                .and_then(|v| v.as_array())
-                .is_some_and(|arr| !arr.is_empty())
-            {
-                return true;
+        #[cfg(target_os = "macos")]
+        {
+            let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+                return false;
+            };
+            let path = home.join("Library/DoNotDisturb/DB/Assertions.json");
+            let Ok(data) = std::fs::read(&path) else {
+                return false;
+            };
+            let Ok(json) = serde_json::from_slice::<serde_json::Value>(&data) else {
+                return false;
+            };
+            let Some(entries) = json.get("data").and_then(|v| v.as_array()) else {
+                return false;
+            };
+            for entry in entries {
+                if entry
+                    .get("storeAssertionRecords")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| !arr.is_empty())
+                {
+                    return true;
+                }
             }
+            false
         }
-        false
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::UI::Shell::{
+                SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME,
+                QUNS_RUNNING_D3D_FULL_SCREEN,
+            };
+            let mut state = 0i32;
+            let hr = unsafe { SHQueryUserNotificationState(&mut state) };
+            if hr != 0 {
+                return false;
+            }
+            matches!(
+                state,
+                QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE | QUNS_QUIET_TIME
+            )
+        }
+        #[cfg(all(not(target_os = "macos"), not(windows)))]
+        {
+            false
+        }
     }
 }
 

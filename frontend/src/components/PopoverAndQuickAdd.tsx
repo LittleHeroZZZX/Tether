@@ -20,6 +20,7 @@ import { tetherBridge } from '../bridge';
 import { useCmdPressed } from '../hooks/useCmdPressed';
 import { useCmdJumpTip } from '../hooks/useCmdJumpTip';
 import { isImeComposingEvent } from '../utils/ime';
+import { isPrimaryModEvent } from '../utils/platform';
 
 export const QuickInboxPopover: React.FC<{ state: AppStatePayload }> = ({ state }) => {
   const lang = state.language;
@@ -106,12 +107,12 @@ export const QuickInboxPopover: React.FC<{ state: AppStatePayload }> = ({ state 
               <div
                 key={task.id}
                 onMouseDown={(e) => {
-                  if (e.metaKey && e.button === 0 && primarySession) {
+                  if (isPrimaryModEvent(e, state.platform) && e.button === 0 && primarySession) {
                     e.preventDefault();
                   }
                 }}
                 onClick={(e) => {
-                  if (e.metaKey && e.button === 0 && primarySession) {
+                  if (isPrimaryModEvent(e, state.platform) && e.button === 0 && primarySession) {
                     e.preventDefault();
                     e.stopPropagation();
                     resetCmdPressed();

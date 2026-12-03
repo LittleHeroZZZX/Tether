@@ -4,7 +4,7 @@
 
 # Tether
 
-**The macOS Command Center for Multi-Agent AI Coding Workflows**
+**The Desktop Command Center for Multi-Agent AI Coding Workflows (macOS & Windows)**
 
 Orchestrate tasks, live sessions, handoff notifications, and remote SSH workspaces across **Codex** and **Antigravity** — built with **Rust + Tauri v2 + React**.
 
@@ -17,7 +17,7 @@ Orchestrate tasks, live sessions, handoff notifications, and remote SSH workspac
     <img src="https://img.shields.io/github/v/release/LittleHeroZZZX/Tether?style=flat-square&color=2563eb" alt="Latest Release" />
   </a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20(Sonoma)-000000?style=flat-square&logo=apple&logoColor=white" alt="macOS 14+" />
-  <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-1f2937?style=flat-square" alt="Apple Silicon and Intel" />
+  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20(x64)-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11" />
   <img src="https://img.shields.io/badge/Built%20with-Rust%20%2B%20Tauri%20v2-f97316?style=flat-square&logo=rust&logoColor=white" alt="Rust + Tauri v2" />
 </p>
 
@@ -115,9 +115,13 @@ flowchart LR
 
 ## Installation
 
-> **Requirements:** macOS 14.0 (Sonoma) or later — supports both **Apple Silicon (`aarch64`)** and **Intel (`x86_64`)**.
+> **Requirements:** macOS 14.0+ (**Apple Silicon `aarch64`** & **Intel `x86_64`**) or Windows 10 / 11 (**x64**).
 
-### Option 1: Homebrew Cask (Recommended)
+### Windows (NSIS Installer)
+
+Download and run `Tether_<version>_x64-setup.exe` from [**GitHub Releases**](https://github.com/LittleHeroZZZX/Tether/releases/latest). The installer sets up `Tether.exe`, the companion `tether.exe` CLI/MCP binary, Start Menu notifications, and automatic updates.
+
+### macOS — Option 1: Homebrew Cask (Recommended)
 
 Installs `/Applications/Tether.app`, clears macOS quarantine automatically, and links `tether`, `tether-ctl`, and `tether-mcp` onto your `PATH`:
 
@@ -131,7 +135,7 @@ Upgrade anytime with:
 brew upgrade --cask tether
 ```
 
-### Option 2: Direct DMG Download
+### macOS — Option 2: Direct DMG Download
 
 Download the installer matching your Mac from [**GitHub Releases**](https://github.com/LittleHeroZZZX/Tether/releases/latest):
 
@@ -172,20 +176,21 @@ tether-mcp                     # Run stdio MCP server (auto-configured by Tether
 
 ## Keyboard Shortcuts
 
-| Shortcut | Action |
-| --- | --- |
-| `⌘ ⇧ Space` | Toggle global Quick Add window |
-| `⌘ N` | Create new task |
-| `⌘ F` | Focus task / milestone / session search |
-| `⌘ + Click` | Jump directly to a bound Antigravity / Codex window |
+| macOS | Windows | Action |
+| --- | --- | --- |
+| `⌘ ⇧ Space` | `Alt + Shift + Space` | Toggle global Quick Add window |
+| `⌘ N` | `Ctrl + N` | Create new task |
+| `⌘ F` | `Ctrl + F` | Focus task / milestone / session search |
+| `⌘ + Click` | `Ctrl + Click` | Jump directly to a bound Antigravity / Codex window |
 
 ---
 
 ## Build from Source
 
-Prerequisites: **Rust (stable)**, **Node.js 20+**, and **Xcode Command Line Tools** on macOS 14+.
+Prerequisites: **Rust (stable)** and **Node.js 20+** (plus Xcode Command Line Tools on macOS, or MSVC Build Tools + WebView2 on Windows).
 
 ```bash
+# macOS
 git clone https://github.com/LittleHeroZZZX/Tether.git
 cd Tether
 
@@ -193,6 +198,11 @@ make build      # Build frontend + Rust workspace
 make test       # Run workspace unit & integration tests
 make package    # Package Tether.app and install to /Applications/Tether.app
 make dmg        # Build dist/Tether_<version>_<arch>.dmg + updater tarball
+```
+
+```powershell
+# Windows (PowerShell)
+./scripts/package_windows.ps1   # Builds frontend, tether.exe CLI, and NSIS installer in dist/
 ```
 
 See [docs/RELEASING.md](docs/RELEASING.md) for the automated CI release pipeline and code-signing guide.

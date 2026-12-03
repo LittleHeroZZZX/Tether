@@ -632,7 +632,8 @@ fn tool_definitions() -> Value {
                             "required": ["task_id", "state"]
                         }
                     },
-                    "hint": { "type": "string", "description": "Short human-readable reason or progress summary (especially helpful for 'blocked' and 'waiting_input')." },
+                    "hint": { "type": "string", "description": "Concise 1-sentence human-readable plain-text summary of the outcome, blocker, or input needed (shown directly in Tether's macOS notification banner and session row; avoid raw XML or Markdown)." },
+                    "label": { "type": "string", "description": "Optional short human-readable topic title for this session (used in notification title when unbound)." },
                     "milestones": { "type": "string", "description": "Optional milestone summary text to write/revise on the bound task at meaningful milestones." },
                     "milestones_mode": { "type": "string", "enum": ["replace", "append"], "description": "Whether 'milestones' replaces (default) or appends to existing milestone notes." },
                     "urls": { "type": "array", "items": { "type": "string" } },

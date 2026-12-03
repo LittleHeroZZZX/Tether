@@ -313,7 +313,9 @@ export interface AppStatePayload {
   is_inspecting_remote_hosts?: boolean;
   installing_remote_host?: string | null;
   notification_auth_status?: 'authorized' | 'provisional' | 'not_determined' | 'denied' | 'unsupported';
+  ai_notification_summary?: boolean;
   app_version?: string;
+  platform?: 'macos' | 'windows' | 'linux';
 }
 
 export interface UpdateCheckResult {

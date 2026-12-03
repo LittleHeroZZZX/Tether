@@ -1,4 +1,5 @@
 use crate::domain::*;
+use crate::handoff::text_sanitizer::extract_human_text;
 use crate::handoff::url_extractor::UrlExtractor;
 use crate::state_machine::aggregator::TodoStateAggregator;
 use crate::state_machine::types::*;
@@ -10,8 +11,11 @@ impl SessionStateMachine {
     pub const MAX_LAST_HINT_LENGTH: usize = 512;
 
     pub fn bounded_hint(raw: Option<&str>) -> Option<String> {
-        let trimmed = raw?.trim();
-        Some(trimmed.chars().take(Self::MAX_LAST_HINT_LENGTH).collect())
+        let cleaned = extract_human_text(raw?);
+        if cleaned.is_empty() {
+            return None;
+        }
+        Some(cleaned.chars().take(Self::MAX_LAST_HINT_LENGTH).collect())
     }
 
     pub fn apply_session_event(
@@ -101,7 +105,19 @@ impl SessionStateMachine {
             }
         }
 
-        let normalized_hint = Self::bounded_hint(event.hint.as_deref());
+        let normalized_hint = Self::bounded_hint(event.hint.as_deref()).or_else(|| {
+            if event.target_state == SessionState::TurnDone {
+                Self::bounded_hint(event.turn_done_output_text.as_deref())
+            } else {
+                None
+            }
+        });
+        let trimmed_label = event
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(120).collect::<String>());
         let trimmed_ssh = event
             .ssh_host
             .as_deref()
@@ -125,10 +141,16 @@ impl SessionStateMachine {
                 let merged_urls =
                     UrlExtractor::merge_and_deduplicate(&[&existing.extracted_urls, &candidate_urls]);
                 let has_new_urls = merged_urls != existing.extracted_urls;
+                let preserve_existing_hint =
+                    event.preserve_existing_hint_on_same_state && !existing.last_hint.is_empty();
                 let has_new_hint = !blocked_preserved
+                    && !preserve_existing_hint
                     && normalized_hint
                         .as_deref()
                         .is_some_and(|h| !h.is_empty() && h != existing.last_hint);
+                let has_new_label = trimmed_label
+                    .as_deref()
+                    .is_some_and(|l| l != existing.label);
                 let has_new_env_mode = event.environment_mode.is_some()
                     && event.environment_mode != existing.environment_mode;
                 let has_new_ssh = trimmed_ssh.is_some() && trimmed_ssh != existing.ssh_host;
@@ -153,6 +175,7 @@ impl SessionStateMachine {
                 if !equal_or_older_seq_block
                     && (has_new_urls
                         || has_new_hint
+                        || has_new_label
                         || has_newer_ts
                         || has_newer_seq
                         || has_new_env_mode
@@ -167,6 +190,11 @@ impl SessionStateMachine {
                     } else if blocked_preserved && existing.last_hint.is_empty() {
                         if let Some(h) = normalized_hint.filter(|s| !s.is_empty()) {
                             existing.last_hint = h;
+                        }
+                    }
+                    if has_new_label {
+                        if let Some(l) = trimmed_label {
+                            existing.label = l;
                         }
                     }
                     if let Some(mode) = event.environment_mode {
@@ -219,6 +247,9 @@ impl SessionStateMachine {
             if let Some(h) = normalized_hint.filter(|s| !s.is_empty()) {
                 existing.last_hint = h;
             }
+            if let Some(l) = trimmed_label {
+                existing.label = l;
+            }
             if let Some(mode) = event.environment_mode {
                 existing.environment_mode = Some(mode);
             }
@@ -243,6 +274,9 @@ impl SessionStateMachine {
             s.state = event.target_state;
             s.extracted_urls = candidate_urls;
             s.last_hint = normalized_hint.unwrap_or_default();
+            if let Some(l) = trimmed_label {
+                s.label = l;
+            }
             s.environment_mode = event.environment_mode;
             s.ssh_host = trimmed_ssh;
             s.workspace_path = trimmed_ws;

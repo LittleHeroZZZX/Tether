@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use url::Url;
@@ -36,27 +35,20 @@ impl Default for AntigravityConfig {
 impl AntigravityConfig {
     pub fn from_env(environment: HashMap<String, String>) -> Self {
         let home = home_directory(&environment);
-        let gemini_base = home.join(".gemini/antigravity");
+        let gemini_base = home.join(".gemini").join("antigravity");
+        let app_support_directory = default_antigravity_app_support_dir(&environment);
+        let antigravity_app_executable_path = Self::resolve_default_app_executable(&environment);
         Self {
             daemon_directory: gemini_base.join("daemon"),
             summaries_database_path: gemini_base
                 .join("conversation_summaries.db")
                 .to_string_lossy()
                 .to_string(),
-            app_support_directory: home.join("Library/Application Support/Antigravity"),
-            antigravity_app_executable_path: Self::resolve_default_app_executable(),
+            app_support_directory,
+            antigravity_app_executable_path,
             bundle_identifier: "com.google.antigravity".to_string(),
             environment,
-            pid_is_alive: Arc::new(|pid| {
-                if pid <= 0 {
-                    return false;
-                }
-                let rc = unsafe { libc::kill(pid, 0) };
-                if rc == 0 {
-                    return true;
-                }
-                std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-            }),
+            pid_is_alive: Arc::new(is_pid_alive),
             http_transport: Arc::new(ReqwestHttpTransport::default()),
             url_opener: Arc::new(DeepLinkUrlOpener),
             process_runner: Arc::new(TokioProcessRunner),
@@ -64,20 +56,103 @@ impl AntigravityConfig {
         }
     }
 
-    fn resolve_default_app_executable() -> String {
-        let candidates = [
-            "/Applications/Antigravity.app/Contents/MacOS/Antigravity",
-            "/Applications/Antigravity 中文.app/Contents/MacOS/Antigravity",
-        ];
-        for path in candidates {
-            if fs::metadata(path)
-                .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-                .unwrap_or(false)
-            {
-                return path.to_string();
+    fn resolve_default_app_executable(env: &HashMap<String, String>) -> String {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = env;
+            let candidates = [
+                "/Applications/Antigravity.app/Contents/MacOS/Antigravity",
+                "/Applications/Antigravity 中文.app/Contents/MacOS/Antigravity",
+            ];
+            for path in candidates {
+                if is_executable_file(Path::new(path)) {
+                    return path.to_string();
+                }
             }
+            candidates[0].to_string()
         }
-        candidates[0].to_string()
+        #[cfg(windows)]
+        {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Some(local) = env
+                .get("LOCALAPPDATA")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                candidates.push(
+                    PathBuf::from(local)
+                        .join("Programs")
+                        .join("Antigravity")
+                        .join("Antigravity.exe"),
+                );
+                candidates.push(
+                    PathBuf::from(local)
+                        .join("Antigravity")
+                        .join("Antigravity.exe"),
+                );
+            }
+            if let Some(pf) = env
+                .get("ProgramFiles")
+                .or_else(|| env.get("PROGRAMFILES"))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                candidates.push(
+                    PathBuf::from(pf)
+                        .join("Antigravity")
+                        .join("Antigravity.exe"),
+                );
+            }
+            if let Some(path_env) = env.get("PATH").or_else(|| env.get("Path")) {
+                for dir in std::env::split_paths(path_env) {
+                    candidates.push(dir.join("Antigravity.exe"));
+                    candidates.push(dir.join("antigravity.exe"));
+                }
+            }
+            for cand in &candidates {
+                if is_executable_file(cand) {
+                    return cand.to_string_lossy().to_string();
+                }
+            }
+            "Antigravity.exe".to_string()
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let _ = env;
+            "antigravity".to_string()
+        }
+    }
+}
+
+fn is_pid_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
+            if handle.is_null() {
+                // ERROR_ACCESS_DENIED (5) means the process exists with higher privilege
+                return std::io::Error::last_os_error().raw_os_error() == Some(5);
+            }
+            let mut exit_code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut exit_code);
+            CloseHandle(handle);
+            ok != 0 && exit_code == STILL_ACTIVE as u32
+        }
     }
 }
 
@@ -124,7 +199,14 @@ pub fn ssh_control_socket_path(host: &str) -> PathBuf {
         hash ^= *b as u64;
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    PathBuf::from(format!("/tmp/tether-ssh-{hash:016x}.ctl"))
+    #[cfg(unix)]
+    {
+        PathBuf::from(format!("/tmp/tether-ssh-{hash:016x}.ctl"))
+    }
+    #[cfg(windows)]
+    {
+        std::env::temp_dir().join(format!("tether-ssh-{hash:016x}.ctl"))
+    }
 }
 
 pub fn ssh_multiplex_args(host: &str, connect_timeout_secs: u64, use_control_master: bool) -> Vec<String> {
@@ -138,6 +220,7 @@ pub fn ssh_multiplex_args(host: &str, connect_timeout_secs: u64, use_control_mas
         "-o".to_string(),
         "ServerAliveCountMax=3".to_string(),
     ];
+    #[cfg(not(windows))]
     if use_control_master {
         let ctl = ssh_control_socket_path(host);
         args.push("-o".to_string());
@@ -147,6 +230,8 @@ pub fn ssh_multiplex_args(host: &str, connect_timeout_secs: u64, use_control_mas
         args.push("-o".to_string());
         args.push(format!("ControlPath={}", ctl.display()));
     }
+    #[cfg(windows)]
+    let _ = (host, use_control_master);
     args
 }
 
@@ -193,6 +278,10 @@ impl AntigravityAdapter {
         connect_timeout_secs: u64,
         exec_timeout_ms: u64,
     ) -> Result<ProcessOutput, String> {
+        let ssh_bin = ssh_executable_path();
+        #[cfg(windows)]
+        let use_cm = false;
+        #[cfg(not(windows))]
         let use_cm = self.config.process_runner.is_production_runner();
         let build_args = |cm: bool| {
             let mut args = ssh_multiplex_args(host, connect_timeout_secs, cm);
@@ -205,7 +294,7 @@ impl AntigravityAdapter {
             .config
             .process_runner
             .run(
-                "/usr/bin/ssh",
+                &ssh_bin,
                 &build_args(use_cm),
                 &self.config.environment,
                 None,
@@ -222,7 +311,7 @@ impl AntigravityAdapter {
                 .config
                 .process_runner
                 .run(
-                    "/usr/bin/ssh",
+                    &ssh_bin,
                     &build_args(true),
                     &self.config.environment,
                     None,
@@ -552,7 +641,9 @@ impl AntigravityAdapter {
                     continue;
                 };
                 let title = row.get(1).and_then(SqliteCell::as_opt_string).unwrap_or_default();
-                let preview = row.get(2).and_then(SqliteCell::as_opt_string).unwrap_or_default();
+                let preview = sanitize_session_hint(
+                    &row.get(2).and_then(SqliteCell::as_opt_string).unwrap_or_default(),
+                );
                 let modified_cell = row.get(3);
                 let uris_json = row.get(4).and_then(SqliteCell::as_opt_string);
                 let status_str = row.get(5).and_then(SqliteCell::as_opt_string).unwrap_or_default();
@@ -1092,12 +1183,11 @@ print(json.dumps({"rpc": rpc_map, "db": db_rows}, ensure_ascii=False))"#;
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                let preview = row
-                    .get("preview")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
+                let preview = sanitize_session_hint(
+                    row.get("preview")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                );
                 let status_str = row.get("status").and_then(Value::as_str).unwrap_or("");
                 let killed = row.get("killed").and_then(Value::as_bool).unwrap_or(false);
                 let project_id = row
@@ -2462,20 +2552,7 @@ fn project_name_from_path(path: &str, fallback: &str) -> String {
 }
 
 fn sanitize_session_hint(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    // Filter out internal protobuf enum names such as EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL
-    if trimmed.contains('_')
-        && !trimmed.contains(' ')
-        && trimmed
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-    {
-        return String::new();
-    }
-    trimmed.to_string()
+    crate::handoff::text_sanitizer::extract_human_text(raw)
 }
 
 fn first_non_empty(candidates: &[Option<&str>]) -> Option<String> {

@@ -5,11 +5,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use tauri_plugin_updater::UpdaterExt;
+#[cfg(target_os = "macos")]
+use tether_core::adapters::macos_request_accessibility_prompt;
 use tether_core::adapters::{
-    macos_accessibility_trusted, macos_request_accessibility_prompt, AdapterDiscoveryWarning,
-    AntigravityHooksInstallResult, AntigravityHooksStatus, CodexHooksInstallResult,
-    CodexHooksStatus, DiscoveredTarget, RemindersProjectMapping, RemindersStateSnapshot,
-    RemindersSyncService, RemoteHostIntegrationStatus, SshTunnelState,
+    macos_accessibility_trusted, AdapterDiscoveryWarning, AntigravityHooksInstallResult,
+    AntigravityHooksStatus, CodexHooksInstallResult, CodexHooksStatus, DiscoveredTarget,
+    RemindersProjectMapping, RemindersStateSnapshot, RemindersSyncService, RemindersTaskLink,
+    RemoteHostIntegrationStatus, SshTunnelState,
 };
 use tether_core::domain::*;
 use tether_core::handoff::{
@@ -18,6 +20,16 @@ use tether_core::handoff::{
 };
 use tether_core::ipc::{HubCounts, HubService, IpcServer};
 use tether_core::state_machine::ActionActor;
+
+pub fn current_platform_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(windows) {
+        "windows"
+    } else {
+        "linux"
+    }
+}
 
 pub const TRAY_ID: &str = "tether-tray";
 
@@ -169,7 +181,9 @@ pub struct WebAppStateDTO {
     pub is_inspecting_remote_hosts: bool,
     pub installing_remote_host: Option<String>,
     pub notification_auth_status: String,
+    pub ai_notification_summary: bool,
     pub app_version: String,
+    pub platform: String,
 }
 
 pub struct UiMutableState {
@@ -305,6 +319,7 @@ impl AppRuntimeState {
         }
 
         let accessibility_trusted = macos_accessibility_trusted();
+        let ai_notification_summary = self.hub_service.store.is_ai_notification_summary_enabled();
         let reminders = self
             .reminders_sync
             .snapshot(&self.hub_service.store, is_syncing_reminders);
@@ -339,7 +354,9 @@ impl AppRuntimeState {
             is_inspecting_remote_hosts,
             installing_remote_host,
             notification_auth_status,
+            ai_notification_summary,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
+            platform: current_platform_name().to_string(),
         }
     }
 
@@ -376,13 +393,62 @@ impl AppRuntimeState {
         });
     }
 
+    pub fn sync_reminders_after_project_move(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        old_links: Vec<RemindersTaskLink>,
+        new_project_id: Option<String>,
+    ) {
+        let new_mapped = new_project_id.as_deref().is_some_and(|pid| {
+            self.hub_service
+                .store
+                .list_reminders_mappings()
+                .ok()
+                .is_some_and(|ms| ms.iter().any(|m| m.enabled && m.project_id == pid))
+        });
+        if old_links.is_empty() && !new_mapped {
+            return;
+        }
+        let rt = Arc::clone(self);
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let sync_svc = Arc::clone(&rt.reminders_sync);
+            let hub = Arc::clone(&rt.hub_service);
+            let new_pid_for_sync = if new_mapped { new_project_id } else { None };
+            let res = tokio::task::spawn_blocking(move || {
+                let mut changed = false;
+                for link in old_links {
+                    if sync_svc.delete_reminder_by_id(&link.reminder_id, &link.reminder_list_id) {
+                        let _ = hub.store.delete_reminders_task_link(&link.task_id);
+                        changed = true;
+                    }
+                }
+                if let Some(pid) = new_pid_for_sync {
+                    let sync_res = sync_svc.sync_project(&hub, &pid);
+                    if sync_res.has_changes() || !sync_res.errors.is_empty() {
+                        changed = true;
+                    }
+                }
+                changed
+            })
+            .await;
+            if matches!(res, Ok(true)) {
+                let _ = rt.emit_state(&app_clone, false);
+            }
+        });
+    }
+
     pub fn update_tray_title(&self, app: &AppHandle, counts: &HubCounts) {
         if let Some(tray) = app.tray_by_id(TRAY_ID) {
-            let title = format!(
+            let summary = format!(
                 "🔔 {} · ⚡ {} · ✅ {}",
                 counts.attention, counts.running, counts.in_review
             );
-            let _ = tray.set_title(Some(title));
+            #[cfg(target_os = "macos")]
+            {
+                let _ = tray.set_title(Some(&summary));
+            }
+            let _ = tray.set_tooltip(Some(format!("Tether — {summary}")));
         }
     }
 
@@ -782,10 +848,39 @@ pub async fn tether_rpc(
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
+                let prev_project_id = rt
+                    .hub_service
+                    .store
+                    .get_task(tid)
+                    .ok()
+                    .flatten()
+                    .and_then(|t| t.project_id);
+                let mut moved_ids = vec![tid.to_string()];
+                if let Ok(desc) = rt.hub_service.store.list_descendant_task_ids(tid) {
+                    moved_ids.extend(desc);
+                }
+                let old_links: Vec<RemindersTaskLink> = moved_ids
+                    .iter()
+                    .filter_map(|id| {
+                        rt.hub_service
+                            .store
+                            .get_reminders_task_link_by_task(id)
+                            .ok()
+                            .flatten()
+                    })
+                    .collect();
                 match rt.hub_service.set_task_parent(tid, parent_id) {
                     Ok(updated) => {
                         rt.ui.lock().unwrap().error_message = None;
-                        rt.trigger_reminders_sync_if_mapped(&app, updated.project_id.as_deref());
+                        if updated.project_id != prev_project_id {
+                            rt.sync_reminders_after_project_move(
+                                &app,
+                                old_links,
+                                updated.project_id.clone(),
+                            );
+                        } else {
+                            rt.trigger_reminders_sync_if_mapped(&app, updated.project_id.as_deref());
+                        }
                     }
                     Err(e) => {
                         rt.ui.lock().unwrap().error_message = Some(e.to_string());
@@ -917,12 +1012,35 @@ pub async fn tether_rpc(
         "updateTask" => {
             if let Some(tv) = params.get("task") {
                 if let Ok(task) = serde_json::from_value::<TodoTask>(tv.clone()) {
-                    if rt.hub_service.store.get_task(&task.id).ok().flatten().is_some() {
-                        let pid = task.project_id.clone();
+                    if let Ok(Some(existing)) = rt.hub_service.store.get_task(&task.id) {
+                        let project_changed = existing.project_id != task.project_id;
+                        let new_pid = task.project_id.clone();
+                        let old_links: Vec<RemindersTaskLink> = if project_changed {
+                            let mut moved_ids = vec![task.id.clone()];
+                            if let Ok(desc) = rt.hub_service.store.list_descendant_task_ids(&task.id) {
+                                moved_ids.extend(desc);
+                            }
+                            moved_ids
+                                .iter()
+                                .filter_map(|id| {
+                                    rt.hub_service
+                                        .store
+                                        .get_reminders_task_link_by_task(id)
+                                        .ok()
+                                        .flatten()
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                         match rt.hub_service.update_task(task) {
                             Ok(_) => {
                                 rt.ui.lock().unwrap().error_message = None;
-                                rt.trigger_reminders_sync_if_mapped(&app, pid.as_deref());
+                                if project_changed {
+                                    rt.sync_reminders_after_project_move(&app, old_links, new_pid);
+                                } else {
+                                    rt.trigger_reminders_sync_if_mapped(&app, new_pid.as_deref());
+                                }
                             }
                             Err(e) => rt.ui.lock().unwrap().error_message = Some(e.to_string()),
                         }
@@ -1691,6 +1809,7 @@ pub async fn tether_rpc(
             let current = tokio::task::spawn_blocking(macos_notifications_auth_status)
                 .await
                 .unwrap_or_else(|_| "unsupported".to_string());
+            #[cfg(target_os = "macos")]
             let next_status = if current == "denied" {
                 let _ = std::process::Command::new("/usr/bin/open")
                     .arg("x-apple.systempreferences:com.apple.Notifications-Settings.extension")
@@ -1701,21 +1820,52 @@ pub async fn tether_rpc(
                     .await
                     .unwrap_or_else(|_| "unsupported".to_string())
             };
+            #[cfg(windows)]
+            let next_status = {
+                let _ = tokio::task::spawn_blocking(|| {
+                    tether_core::handoff::open_url_windows("ms-settings:notifications")
+                })
+                .await;
+                current
+            };
+            #[cfg(all(not(target_os = "macos"), not(windows)))]
+            let next_status = current;
             rt.ui.lock().unwrap().notification_auth_status = next_status;
+            serde_json::to_value(rt.emit_state(&app, false)).unwrap_or(json!({}))
+        }
+
+        "setAiNotificationSummary" => {
+            if let Some(enabled) = params.get("enabled").and_then(Value::as_bool) {
+                match rt
+                    .hub_service
+                    .store
+                    .set_ai_notification_summary_enabled(enabled)
+                {
+                    Ok(_) => rt.ui.lock().unwrap().error_message = None,
+                    Err(e) => rt.ui.lock().unwrap().error_message = Some(e.to_string()),
+                }
+            }
             serde_json::to_value(rt.emit_state(&app, false)).unwrap_or(json!({}))
         }
 
         "sendTestNotification" => {
             let lang = rt.ui.lock().unwrap().language;
+            let os_label = if cfg!(windows) {
+                "Windows"
+            } else if cfg!(target_os = "macos") {
+                "macOS"
+            } else {
+                "Desktop"
+            };
             let (title, subtitle, body) = match lang {
                 AppLanguage::ZhHans => (
                     "Tether 通知测试".to_string(),
                     "系统通知链路正常".to_string(),
-                    "当你配置的触发时机命中时，Tether 将像这样向你发送 macOS 原生通知。".to_string(),
+                    format!("当你配置的触发时机命中时，Tether 将像这样向你发送 {os_label} 原生通知。"),
                 ),
                 AppLanguage::En => (
                     "Tether Test Notification".to_string(),
-                    "Native macOS notifications active".to_string(),
+                    format!("Native {os_label} notifications active"),
                     "Tether will deliver alerts like this whenever your enabled trigger timings fire.".to_string(),
                 ),
             };
@@ -1727,7 +1877,7 @@ pub async fn tether_rpc(
                 if st == "denied" {
                     return (
                         st,
-                        Err("macOS notifications are denied for Tether. Enable them in System Settings → Notifications → Tether.".to_string()),
+                        Err(format!("{os_label} notifications are denied for Tether. Enable them in System Settings → Notifications → Tether.")),
                     );
                 }
                 let payload = NotificationPayload {
@@ -1759,13 +1909,16 @@ pub async fn tether_rpc(
         }
 
         "requestAccessibilityPermission" => {
-            let trusted = tokio::task::spawn_blocking(macos_request_accessibility_prompt)
-                .await
-                .unwrap_or(false);
-            if !trusted {
-                let _ = std::process::Command::new("/usr/bin/open")
-                    .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-                    .spawn();
+            #[cfg(target_os = "macos")]
+            {
+                let trusted = tokio::task::spawn_blocking(macos_request_accessibility_prompt)
+                    .await
+                    .unwrap_or(false);
+                if !trusted {
+                    let _ = std::process::Command::new("/usr/bin/open")
+                        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+                        .spawn();
+                }
             }
             serde_json::to_value(rt.emit_state(&app, false)).unwrap_or(json!({}))
         }

@@ -318,6 +318,9 @@ pub trait ProcessRunning: Send + Sync {
     ) -> Result<SpawnedLineResult, String>;
 }
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 #[derive(Debug, Default)]
 pub struct TokioProcessRunner;
 
@@ -342,6 +345,10 @@ impl ProcessRunning for TokioProcessRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         if let Some(dir) = current_directory.filter(|s| !s.is_empty()) {
             cmd.current_dir(dir);
         }
@@ -375,6 +382,11 @@ impl ProcessRunning for TokioProcessRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         if let Some(dir) = current_directory.filter(|s| !s.is_empty()) {
             cmd.current_dir(dir);
         }
@@ -398,6 +410,10 @@ impl ProcessRunning for TokioProcessRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         if let Some(dir) = current_directory.filter(|s| !s.is_empty()) {
             cmd.current_dir(dir);
         }
@@ -511,17 +527,172 @@ pub fn home_directory(env: &HashMap<String, String>) -> PathBuf {
     if let Some(h) = env.get("HOME").map(|s| s.trim()).filter(|s| !s.is_empty()) {
         return PathBuf::from(h);
     }
+    if let Some(up) = env
+        .get("USERPROFILE")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return PathBuf::from(up);
+    }
+    if let (Some(drive), Some(path)) = (
+        env.get("HOMEDRIVE").map(|s| s.trim()).filter(|s| !s.is_empty()),
+        env.get("HOMEPATH").map(|s| s.trim()).filter(|s| !s.is_empty()),
+    ) {
+        return PathBuf::from(format!("{drive}{path}"));
+    }
     std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .unwrap_or_else(std::env::temp_dir)
 }
 
 pub fn expand_tilde(raw: &str, env: &HashMap<String, String>) -> String {
     if raw == "~" {
         return home_directory(env).to_string_lossy().to_string();
     }
-    if let Some(rest) = raw.strip_prefix("~/") {
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
         return home_directory(env).join(rest).to_string_lossy().to_string();
     }
     raw.to_string()
+}
+
+pub fn default_tether_data_dir(env: &HashMap<String, String>) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        home_directory(env).join("Library/Application Support/Tether")
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = env
+            .get("APPDATA")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            return PathBuf::from(appdata).join("Tether");
+        }
+        if env.get("HOME").is_some_and(|s| !s.trim().is_empty())
+            || env.get("USERPROFILE").is_some_and(|s| !s.trim().is_empty())
+        {
+            return home_directory(env)
+                .join("AppData")
+                .join("Roaming")
+                .join("Tether");
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|s| !s.is_empty()) {
+            return PathBuf::from(appdata).join("Tether");
+        }
+        home_directory(env)
+            .join("AppData")
+            .join("Roaming")
+            .join("Tether")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = env
+            .get("XDG_DATA_HOME")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            return PathBuf::from(expand_tilde(xdg, env)).join("tether");
+        }
+        home_directory(env).join(".local/share/tether")
+    }
+}
+
+pub fn default_antigravity_app_support_dir(env: &HashMap<String, String>) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        home_directory(env).join("Library/Application Support/Antigravity")
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = env
+            .get("APPDATA")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            return PathBuf::from(appdata).join("Antigravity");
+        }
+        if env.get("HOME").is_some_and(|s| !s.trim().is_empty())
+            || env.get("USERPROFILE").is_some_and(|s| !s.trim().is_empty())
+        {
+            return home_directory(env)
+                .join("AppData")
+                .join("Roaming")
+                .join("Antigravity");
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|s| !s.is_empty()) {
+            return PathBuf::from(appdata).join("Antigravity");
+        }
+        home_directory(env)
+            .join("AppData")
+            .join("Roaming")
+            .join("Antigravity")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        home_directory(env).join(".config/Antigravity")
+    }
+}
+
+pub fn ssh_executable_path() -> String {
+    #[cfg(windows)]
+    {
+        if let Some(sys_root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")) {
+            let cand = PathBuf::from(sys_root)
+                .join("System32")
+                .join("OpenSSH")
+                .join("ssh.exe");
+            if cand.is_file() {
+                return cand.to_string_lossy().to_string();
+            }
+        }
+        "ssh.exe".to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        "/usr/bin/ssh".to_string()
+    }
+}
+
+pub fn is_executable_file(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+            .unwrap_or(false)
+    }
+    #[cfg(windows)]
+    {
+        std::fs::metadata(path).map(|m| m.is_file()).unwrap_or(false)
+    }
+}
+
+pub fn atomic_replace_file(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::rename(src, dst)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+        let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
 }

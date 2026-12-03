@@ -26,6 +26,7 @@ import {
   findBestReminderListMatch,
   sortReminderListsBySimilarity,
 } from '../utils/similarity';
+import { isMacPlatform } from '../utils/platform';
 
 interface OnboardingModalProps {
   state: AppStatePayload;
@@ -50,8 +51,17 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
   onComplete,
 }) => {
   const lang = state.language;
-  const [step, setStep] = useState(0);
+  const isMac = isMacPlatform(state.platform);
+  const visibleSteps = useMemo(
+    () => (isMac ? STEPS : STEPS.filter((s) => s.id === 1 || s.id === 2)),
+    [isMac]
+  );
+  const [step, setStep] = useState<number>(() => (isMacPlatform(state.platform) ? 0 : 1));
   const [direction, setDirection] = useState(1);
+  const currentStepIdx = Math.max(
+    0,
+    visibleSteps.findIndex((s) => s.id === step)
+  );
 
   // Step 3: Selective project scan & selection
   const [scannedTargets, setScannedTargets] = useState<DiscoveredTarget[] | null>(null);
@@ -211,7 +221,10 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
   };
 
   const finishOnboarding = async () => {
-    if (isRemAuth && reminders.mappings.some((m) => m.enabled)) {
+    if (step === 2 && selectedKeys.size > 0) {
+      await handleImportSelected();
+    }
+    if (isMac && isRemAuth && reminders.mappings.some((m) => m.enabled)) {
       const res = await tetherBridge.remindersSyncNow(null);
       if (res.state) onStateChange(res.state);
     }
@@ -259,12 +272,12 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
             </button>
           </div>
 
-          {/* 4-Step Indicator */}
-          <div className="mt-4 grid grid-cols-4 gap-2">
-            {STEPS.map((s) => {
+          {/* Step Indicator */}
+          <div className={`mt-4 grid gap-2 ${visibleSteps.length === 2 ? 'grid-cols-2' : 'grid-cols-4'}`}>
+            {visibleSteps.map((s, idx) => {
               const Icon = s.icon;
               const active = step === s.id;
-              const done = step > s.id;
+              const done = currentStepIdx > idx;
               return (
                 <button
                   key={s.id}
@@ -287,7 +300,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                         : 'bg-[var(--bg-elevated)] text-[var(--text-muted)]'
                     }`}
                   >
-                    {done ? <Check className="h-3 w-3" /> : s.id + 1}
+                    {done ? <Check className="h-3 w-3" /> : idx + 1}
                   </span>
                   <span className="truncate text-[12px] font-medium flex items-center gap-1">
                     <Icon className="h-3.5 w-3.5 shrink-0 opacity-70" />
@@ -920,23 +933,23 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
           </button>
 
           <div className="flex items-center gap-2">
-            {step > 0 && (
+            {currentStepIdx > 0 && (
               <button
                 type="button"
                 disabled={isAdvancing}
-                onClick={() => void goTo(step - 1)}
+                onClick={() => void goTo(visibleSteps[currentStepIdx - 1].id)}
                 className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 text-[12.5px] font-medium text-[var(--text-primary)] transition hover:border-[var(--border-strong)] disabled:opacity-50"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
                 {t(lang, 'onboarding.back')}
               </button>
             )}
-            {step < STEPS.length - 1 ? (
+            {currentStepIdx < visibleSteps.length - 1 ? (
               <motion.button
                 whileTap={{ scale: 0.97 }}
                 type="button"
                 disabled={isAdvancing || state.is_importing_targets}
-                onClick={() => void goTo(step + 1)}
+                onClick={() => void goTo(visibleSteps[currentStepIdx + 1].id)}
                 className="btn-primary inline-flex items-center gap-1 rounded-xl px-4 py-2 text-[12.5px] font-medium disabled:opacity-50"
               >
                 {step === 2 && selectedKeys.size > 0

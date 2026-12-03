@@ -1,4 +1,5 @@
 import type { AppLanguage, HandoffScope, HandoffTrigger, SessionState, TaskPriority, TaskStatus } from './types';
+import { isMacPlatform, isWindowsPlatform } from './utils/platform';
 
 type Dictionary = Record<string, string>;
 
@@ -361,6 +362,10 @@ const en: Dictionary = {
   'settings.rules.notif_panel.testing': 'Sending…',
   'settings.rules.notif_panel.test_ok': 'Test notification delivered!',
   'settings.rules.notif_panel.denied_hint': 'Notifications are blocked in macOS. Enable Tether in System Settings → Notifications → Tether.',
+  'settings.rules.ai_summary.title': 'AI Notification Summary (MCP)',
+  'settings.rules.ai_summary.desc': 'Ask agents via hook context to call MCP (tether_report_status) with a concise 1-sentence human-readable summary before finishing a turn or asking for input. Falls back to the reply excerpt when omitted.',
+  'settings.rules.ai_summary.on': 'Enabled',
+  'settings.rules.ai_summary.off': 'Disabled',
   'settings.rules.timings.title': 'Notification Trigger Timings',
   'settings.rules.timings.desc': 'Choose exactly which lifecycle events send macOS notifications and whether they still alert while the Agent window is focused.',
   'settings.rules.timings.desc.on_waiting_input': 'Agent paused waiting for your approval, confirmation, or reply',
@@ -800,6 +805,10 @@ const zh: Dictionary = {
   'settings.rules.notif_panel.testing': '发送中…',
   'settings.rules.notif_panel.test_ok': '已发送测试通知！',
   'settings.rules.notif_panel.denied_hint': 'macOS 当前拦截了 Tether 通知，请在「系统设置 → 通知 → Tether」中开启允许通知。',
+  'settings.rules.ai_summary.title': 'AI 精短通知摘要（MCP）',
+  'settings.rules.ai_summary.desc': '开启后，Tether 会通过 Hook 提示 Agent 在本轮结束或需要人工介入前调用 MCP (tether_report_status) 返回一句话的人类可读摘要作为通知正文；若未返回则自动回退到回复内容摘录。',
+  'settings.rules.ai_summary.on': '已开启',
+  'settings.rules.ai_summary.off': '已关闭',
   'settings.rules.timings.title': '通知触发时机',
   'settings.rules.timings.desc': '自由开关每个节点是否发送系统通知，以及当 Agent 窗口处于前台时是否仍然弹窗提醒。',
   'settings.rules.timings.desc.on_waiting_input': 'Agent 等待你审批、授权或补充输入时',
@@ -883,6 +892,20 @@ const zh: Dictionary = {
 export function t(lang: AppLanguage, key: string, vars?: Record<string, string | number>): string {
   const dict = lang === 'zh-Hans' ? zh : en;
   let value = dict[key] ?? en[key] ?? key;
+  if (!isMacPlatform()) {
+    const osName = isWindowsPlatform() ? 'Windows' : 'Linux';
+    value = value
+      .replace(/⌘↵/g, 'Ctrl+Enter')
+      .replace(/⌘ ⇧ Space/g, 'Alt+Shift+Space')
+      .replace(/⌘⇧Space/g, 'Alt+Shift+Space')
+      .replace(/⌘/g, 'Ctrl')
+      .replace(/Tether\.app/g, 'Tether')
+      .replace(/this Mac/g, isWindowsPlatform() ? 'this PC' : 'this machine')
+      .replace(/这台 Mac/g, '这台电脑');
+    if (!key.includes('reminders')) {
+      value = value.replace(/macOS/g, osName);
+    }
+  }
   if (vars) {
     for (const [k, v] of Object.entries(vars)) {
       value = value.replace(`{${k}}`, String(v));

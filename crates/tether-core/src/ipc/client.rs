@@ -7,6 +7,7 @@ pub struct IpcClient;
 impl IpcClient {
     const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
+    #[cfg(unix)]
     pub fn send_sync(
         request: &IpcRequest,
         socket_path: Option<&str>,
@@ -102,9 +103,8 @@ impl IpcClient {
             if response_buf.len() > Self::MAX_RESPONSE_BYTES {
                 return Err(IpcError::MessageTooLarge(response_buf.len()));
             }
-            let n = unsafe {
-                libc::read(fd, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len())
-            };
+            let n =
+                unsafe { libc::read(fd, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len()) };
             if n > 0 {
                 response_buf.extend_from_slice(&chunk[..n as usize]);
             } else if n == 0 {
@@ -123,21 +123,147 @@ impl IpcClient {
         }
     }
 
+    #[cfg(windows)]
+    async fn send_windows_async(
+        request: &IpcRequest,
+        socket_path: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<IpcResponse, IpcError> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::windows::named_pipe::ClientOptions;
+
+        let resolved = SocketPathResolver::resolve(socket_path);
+        let pipe_name = SocketPathResolver::windows_pipe_name(&resolved);
+        let effective_timeout_ms = timeout_ms.max(1);
+        let deadline = Instant::now() + Duration::from_millis(effective_timeout_ms);
+
+        // 1. Connect to Windows Named Pipe, retrying briefly on ERROR_PIPE_BUSY (231)
+        let mut client = loop {
+            match ClientOptions::new().open(&pipe_name) {
+                Ok(c) => break c,
+                Err(e) if e.raw_os_error() == Some(231) => {
+                    if Instant::now() >= deadline {
+                        return Err(IpcError::Timeout(effective_timeout_ms));
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(e) => {
+                    return Err(IpcError::ConnectFailed(
+                        resolved,
+                        e.raw_os_error().unwrap_or(1),
+                    ));
+                }
+            }
+        };
+
+        // 2. Encode and write request + '\n'
+        let mut payload = serde_json::to_vec(request)
+            .map_err(|e| IpcError::MalformedResponse(e.to_string()))?;
+        payload.push(b'\n');
+
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(IpcError::Timeout(effective_timeout_ms));
+        }
+        match tokio::time::timeout(rem, async {
+            client.write_all(&payload).await?;
+            client.flush().await
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(IpcError::WriteFailed(e.raw_os_error().unwrap_or(1))),
+            Err(_) => return Err(IpcError::Timeout(effective_timeout_ms)),
+        }
+
+        // 3. Read response line until '\n'
+        let mut response_buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            if let Some(nl_idx) = response_buf.iter().position(|&b| b == b'\n') {
+                let mut frame = &response_buf[..nl_idx];
+                if frame.last() == Some(&b'\r') {
+                    frame = &frame[..frame.len() - 1];
+                }
+                return serde_json::from_slice::<IpcResponse>(frame)
+                    .map_err(|e| IpcError::MalformedResponse(e.to_string()));
+            }
+            if response_buf.len() > Self::MAX_RESPONSE_BYTES {
+                return Err(IpcError::MessageTooLarge(response_buf.len()));
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(IpcError::Timeout(effective_timeout_ms));
+            }
+            match tokio::time::timeout(rem, client.read(&mut chunk)).await {
+                Ok(Ok(0)) => return Err(IpcError::UnexpectedEof),
+                Ok(Ok(n)) => response_buf.extend_from_slice(&chunk[..n]),
+                Ok(Err(e)) => return Err(IpcError::ReadFailed(e.raw_os_error().unwrap_or(1))),
+                Err(_) => return Err(IpcError::Timeout(effective_timeout_ms)),
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn send_sync(
+        request: &IpcRequest,
+        socket_path: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<IpcResponse, IpcError> {
+        let req_clone = request.clone();
+        let sock_clone = socket_path.map(str::to_string);
+        if tokio::runtime::Handle::try_current().is_ok() {
+            // Avoid nested block_on inside an active Tokio worker thread
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| IpcError::ConnectFailed(String::new(), e.raw_os_error().unwrap_or(1)))?;
+                rt.block_on(Self::send_windows_async(
+                    &req_clone,
+                    sock_clone.as_deref(),
+                    timeout_ms,
+                ))
+            })
+            .join()
+            .map_err(|_| IpcError::ReadFailed(1))?
+        } else {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| IpcError::ConnectFailed(String::new(), e.raw_os_error().unwrap_or(1)))?;
+            rt.block_on(Self::send_windows_async(
+                &req_clone,
+                sock_clone.as_deref(),
+                timeout_ms,
+            ))
+        }
+    }
+
     pub async fn send(
         request: IpcRequest,
         socket_path: Option<String>,
         timeout_ms: u64,
     ) -> Result<IpcResponse, IpcError> {
-        tokio::task::spawn_blocking(move || {
-            Self::send_sync(&request, socket_path.as_deref(), timeout_ms)
-        })
-        .await
-        .map_err(|e| IpcError::MalformedResponse(e.to_string()))?
+        #[cfg(windows)]
+        {
+            Self::send_windows_async(&request, socket_path.as_deref(), timeout_ms).await
+        }
+        #[cfg(unix)]
+        {
+            tokio::task::spawn_blocking(move || {
+                Self::send_sync(&request, socket_path.as_deref(), timeout_ms)
+            })
+            .await
+            .map_err(|e| IpcError::MalformedResponse(e.to_string()))?
+        }
     }
 }
 
+#[cfg(unix)]
 struct FdGuard(libc::c_int);
 
+#[cfg(unix)]
 impl Drop for FdGuard {
     fn drop(&mut self) {
         if self.0 >= 0 {
@@ -148,6 +274,7 @@ impl Drop for FdGuard {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn configure_nonblocking_socket(fd: libc::c_int) {
     unsafe {
         let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
@@ -169,12 +296,14 @@ pub(crate) fn configure_nonblocking_socket(fd: libc::c_int) {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn last_errno() -> i32 {
     std::io::Error::last_os_error()
         .raw_os_error()
         .unwrap_or(libc::EIO)
 }
 
+#[cfg(unix)]
 fn wait_poll(
     fd: libc::c_int,
     events: libc::c_short,

@@ -1,5 +1,5 @@
 use crate::adapters::codex_hooks::CodexHooksInstaller;
-use crate::adapters::types::{expand_tilde, home_directory};
+use crate::adapters::types::{atomic_replace_file, expand_tilde, home_directory};
 use crate::domain::{format_backup_timestamp, new_uuid, TetherTime, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -472,7 +472,7 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<(), AntigravityHooksInstalle
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let tmp = parent.join(format!(".hooks.json.tmp.{}", new_uuid()));
     fs::write(&tmp, data).map_err(|e| AntigravityHooksInstallerError::IoFailure(e.to_string()))?;
-    fs::rename(&tmp, path).map_err(|e| {
+    atomic_replace_file(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         AntigravityHooksInstallerError::IoFailure(e.to_string())
     })

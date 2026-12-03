@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod bridge;
 mod config;
 mod headless;
@@ -10,11 +12,11 @@ use config::{LaunchOptions, PreferencesStore};
 use std::collections::HashMap;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
+use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{
-    ActivationPolicy, Emitter, Manager, PhysicalPosition, TitleBarStyle, WebviewUrl,
-    WebviewWindowBuilder,
-};
+#[cfg(target_os = "macos")]
+use tauri::{ActivationPolicy, TitleBarStyle};
+use tauri::{Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use tether_core::adapters::{AdapterHub, RemindersSyncService, SshTunnelManager, WindowFocuser};
 use tether_core::handoff::{
@@ -23,6 +25,85 @@ use tether_core::handoff::{
 };
 use tether_core::ipc::{HubService, IpcError, IpcServer, SocketPathResolver};
 use tether_core::storage::TetherStore;
+
+fn quickadd_shortcut_modifiers() -> Modifiers {
+    #[cfg(target_os = "macos")]
+    {
+        Modifiers::SUPER | Modifiers::SHIFT
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Modifiers::ALT | Modifiers::SHIFT
+    }
+}
+
+fn position_popover_near_tray(
+    pop: &tauri::WebviewWindow,
+    rect: tauri::Rect,
+) {
+    let (rx, ry) = match rect.position {
+        tauri::Position::Physical(p) => (p.x, p.y),
+        tauri::Position::Logical(p) => (p.x as i32, p.y as i32),
+    };
+    let (rw, rh) = match rect.size {
+        tauri::Size::Physical(s) => (s.width as i32, s.height as i32),
+        tauri::Size::Logical(s) => (s.width as i32, s.height as i32),
+    };
+    let (pop_w, pop_h) = pop
+        .outer_size()
+        .map(|s| (s.width as i32, s.height as i32))
+        .unwrap_or((380, 500));
+
+    // Find the monitor containing the tray icon rect so we can clamp horizontally
+    // and flip above the taskbar on Windows (where the tray usually sits at the bottom).
+    let monitor_bounds = pop
+        .available_monitors()
+        .ok()
+        .and_then(|monitors| {
+            let cx = rx + rw / 2;
+            let cy = ry + rh / 2;
+            monitors
+                .into_iter()
+                .find(|m| {
+                    let pos = m.position();
+                    let sz = m.size();
+                    cx >= pos.x
+                        && cx < pos.x + sz.width as i32
+                        && cy >= pos.y
+                        && cy < pos.y + sz.height as i32
+                })
+                .or_else(|| pop.primary_monitor().ok().flatten())
+        })
+        .or_else(|| pop.current_monitor().ok().flatten());
+
+    let mut x = rx + rw / 2 - pop_w / 2;
+    let mut y = ry + rh + 6;
+
+    if let Some(mon) = monitor_bounds {
+        let mpos = mon.position();
+        let msz = mon.size();
+        let left = mpos.x + 8;
+        let right = mpos.x + msz.width as i32 - pop_w - 8;
+        let top = mpos.y + 8;
+        let bottom = mpos.y + msz.height as i32;
+
+        if right >= left {
+            x = x.clamp(left, right);
+        } else {
+            x = left;
+        }
+        if y + pop_h + 8 > bottom {
+            // Taskbar is at the bottom: place popover cleanly above the tray icon
+            y = (ry - pop_h - 8).max(top);
+        } else {
+            y = y.max(top);
+        }
+    } else {
+        x = x.max(8);
+    }
+
+    let _ = pop.set_position(PhysicalPosition::new(x, y));
+}
 
 fn main() -> ExitCode {
     let options = LaunchOptions::parse_env_and_args();
@@ -90,6 +171,8 @@ fn main() -> ExitCode {
             installing_remote_host: None,
             notification_auth_status: if suppress_activation {
                 "unsupported".to_string()
+            } else if cfg!(windows) {
+                "authorized".to_string()
             } else {
                 "not_determined".to_string()
             },
@@ -99,6 +182,7 @@ fn main() -> ExitCode {
     let rt_for_setup = Arc::clone(&runtime_state);
     let rt_for_exit = Arc::clone(&runtime_state);
     let socket_for_setup = resolved_socket.clone();
+    let shortcut_mods = quickadd_shortcut_modifiers();
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
@@ -107,7 +191,7 @@ fn main() -> ExitCode {
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(move |app, shortcut, event| {
                     if event.state() == ShortcutState::Pressed
-                        && shortcut.matches(Modifiers::SUPER | Modifiers::SHIFT, Code::Space)
+                        && shortcut.matches(shortcut_mods, Code::Space)
                     {
                         toggle_quickadd_window(app, suppress_activation);
                     }
@@ -117,7 +201,7 @@ fn main() -> ExitCode {
         .manage(Arc::clone(&runtime_state))
         .invoke_handler(tauri::generate_handler![tether_rpc])
         .setup(move |app| {
-            // Initialize native macOS UNUserNotificationCenter delegate & click-to-focus handler
+            // Initialize native OS notification delegate & click-to-focus handler (macOS UNUserNotificationCenter / Windows Toast)
             if !suppress_activation && MacOsNotificationDispatcher::is_bundled_app_process() {
                 let app_for_click = app.handle().clone();
                 let rt_for_click = Arc::clone(&rt_for_setup);
@@ -187,36 +271,48 @@ fn main() -> ExitCode {
                 }
             }
 
-            // Register SIGTERM / SIGINT synchronously BEFORE binding the IPC socket
-            // so even an immediate SIGTERM right after `ping` succeeds exits cleanly with code 0.
-            let (mut sigterm, mut sigint) = tauri::async_runtime::block_on(async {
-                (
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok(),
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok(),
-                )
-            });
+            // Register OS termination signals cleanly before binding IPC
             let app_handle_sig = app.handle().clone();
             let rt_for_sig = Arc::clone(&rt_for_setup);
-            tauri::async_runtime::spawn(async move {
-                tokio::select! {
-                    _ = async {
-                        if let Some(ref mut s) = sigint {
-                            s.recv().await;
-                        } else {
-                            let _ = tokio::signal::ctrl_c().await;
-                        }
-                    } => {}
-                    _ = async {
-                        if let Some(ref mut s) = sigterm {
-                            s.recv().await;
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    } => {}
-                }
-                rt_for_sig.shutdown();
-                app_handle_sig.exit(0);
-            });
+            #[cfg(unix)]
+            {
+                let (mut sigterm, mut sigint) = tauri::async_runtime::block_on(async {
+                    (
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                            .ok(),
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                            .ok(),
+                    )
+                });
+                tauri::async_runtime::spawn(async move {
+                    tokio::select! {
+                        _ = async {
+                            if let Some(ref mut s) = sigint {
+                                s.recv().await;
+                            } else {
+                                let _ = tokio::signal::ctrl_c().await;
+                            }
+                        } => {}
+                        _ = async {
+                            if let Some(ref mut s) = sigterm {
+                                s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {}
+                    }
+                    rt_for_sig.shutdown();
+                    app_handle_sig.exit(0);
+                });
+            }
+            #[cfg(not(unix))]
+            {
+                tauri::async_runtime::spawn(async move {
+                    let _ = tokio::signal::ctrl_c().await;
+                    rt_for_sig.shutdown();
+                    app_handle_sig.exit(0);
+                });
+            }
 
             // Start IPC server inside Tauri's Tokio runtime
             let hub_for_ipc = Arc::clone(&rt_for_setup.hub_service);
@@ -228,23 +324,27 @@ fn main() -> ExitCode {
                 }),
             );
             let start_res = tauri::async_runtime::block_on(async { server.start() });
-            match start_res {
+            let tunnel_target = match start_res {
                 Ok(()) => {
+                    let target = server.ssh_forward_target();
                     *rt_for_setup.ipc_server.lock().unwrap() = Some(server);
+                    target
                 }
                 Err(IpcError::DaemonAlreadyRunning(path)) => {
                     rt_for_setup.ui.lock().unwrap().ipc_warning_message = Some(format!(
                         "Another Tether daemon is already listening on {path}"
                     ));
+                    socket_for_setup.clone()
                 }
                 Err(e) => {
                     rt_for_setup.ui.lock().unwrap().ipc_warning_message =
                         Some(format!("IPC server unavailable: {e}"));
+                    socket_for_setup.clone()
                 }
-            }
+            };
 
             // Start self-healing SSH reverse tunnels + background wild-session polling
-            let tunnel_mgr = SshTunnelManager::new(&socket_for_setup);
+            let tunnel_mgr = SshTunnelManager::new(&tunnel_target);
             let app_for_tunnel = app.handle().clone();
             let rt_for_tunnel = Arc::clone(&rt_for_setup);
             tunnel_mgr.set_on_state_change(Arc::new(move || {
@@ -258,8 +358,8 @@ fn main() -> ExitCode {
                 hub_for_init.start_wild_session_polling(2.0);
             });
 
-            // 1. Main frameless full-bleed window (Overlay title bar, hidden title, zero NSToolbar overlap)
-            let main_win = WebviewWindowBuilder::new(
+            // 1. Main window (macOS: Overlay full-bleed title bar; Windows: native decorated title bar)
+            let mut main_builder = WebviewWindowBuilder::new(
                 app,
                 "main",
                 WebviewUrl::App("index.html".into()),
@@ -269,16 +369,22 @@ fn main() -> ExitCode {
             .min_inner_size(920.0, 540.0)
             .resizable(true)
             .decorations(true)
-            .title_bar_style(TitleBarStyle::Overlay)
-            .hidden_title(true)
             .visible(!suppress_activation)
-            .focused(!suppress_activation)
-            .build()?;
+            .focused(!suppress_activation);
+
+            #[cfg(target_os = "macos")]
+            {
+                main_builder = main_builder
+                    .title_bar_style(TitleBarStyle::Overlay)
+                    .hidden_title(true);
+            }
+
+            let main_win = main_builder.build()?;
 
             let main_win_clone = main_win.clone();
             main_win.on_window_event(move |event| {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    // Closing main window hides to Menu Bar Tray instead of terminating
+                    // Closing main window hides to system tray instead of terminating
                     api.prevent_close();
                     let _ = main_win_clone.hide();
                 }
@@ -307,7 +413,7 @@ fn main() -> ExitCode {
                 }
             });
 
-            // 3. Floating Quick Add Spotlight window (540x340, Cmd+Shift+Space)
+            // 3. Floating Quick Add Spotlight window (540x340, Cmd+Shift+Space / Alt+Shift+Space)
             let quickadd_win = WebviewWindowBuilder::new(
                 app,
                 "quickadd",
@@ -330,51 +436,84 @@ fn main() -> ExitCode {
                 }
             });
 
-            // 4. Menu Bar Tray icon with live counts title
+            // 4. System Tray / Menu Bar icon with live counts & right-click context menu
             let initial_counts = rt_for_setup
                 .hub_service
                 .current_snapshot(true)
                 .map(|s| s.counts)
                 .unwrap_or_default();
-            let initial_title = format!(
+            let initial_summary = format!(
                 "🔔 {} · ⚡ {} · ✅ {}",
                 initial_counts.attention, initial_counts.running, initial_counts.in_review
             );
+
+            let open_item = MenuItemBuilder::with_id("tray_open", "Open Tether").build(app)?;
+            let quickadd_item = MenuItemBuilder::with_id(
+                "tray_quickadd",
+                if cfg!(target_os = "macos") {
+                    "Quick Add (⌘⇧Space)"
+                } else {
+                    "Quick Add (Alt+Shift+Space)"
+                },
+            )
+            .build(app)?;
+            let quit_item = MenuItemBuilder::with_id("tray_quit", "Quit Tether").build(app)?;
+            let tray_menu = MenuBuilder::new(app)
+                .item(&open_item)
+                .item(&quickadd_item)
+                .separator()
+                .item(&quit_item)
+                .build()?;
+
             let mut tray_builder = TrayIconBuilder::with_id(TRAY_ID)
-                .title(&initial_title)
-                .tooltip("Tether — Agent TODO Hub");
-            if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png")) {
+                .tooltip(format!("Tether — {initial_summary}"))
+                .menu(&tray_menu)
+                .show_menu_on_left_click(false);
+
+            #[cfg(target_os = "macos")]
+            {
+                tray_builder = tray_builder.title(&initial_summary);
+            }
+
+            #[cfg(windows)]
+            let tray_icon_bytes: &[u8] = include_bytes!("../icons/icon.png");
+            #[cfg(not(windows))]
+            let tray_icon_bytes: &[u8] = include_bytes!("../icons/tray.png");
+
+            if let Ok(icon) = tauri::image::Image::from_bytes(tray_icon_bytes) {
                 tray_builder = tray_builder.icon(icon);
             }
+
+            let rt_for_menu = Arc::clone(&rt_for_setup);
             let _tray = tray_builder
-                .on_tray_icon_event(move |tray, event| {
-                    if let TrayIconEvent::Click {
+                .on_menu_event(move |app_handle, event| match event.id().as_ref() {
+                    "tray_open" => {
+                        hide_popover_window(app_handle);
+                        show_main_window(app_handle, suppress_activation);
+                    }
+                    "tray_quickadd" => {
+                        hide_popover_window(app_handle);
+                        toggle_quickadd_window(app_handle, suppress_activation);
+                    }
+                    "tray_quit" => {
+                        rt_for_menu.shutdown();
+                        app_handle.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(move |tray, event| match event {
+                    TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
                         rect,
                         ..
-                    } = event
-                    {
+                    } => {
                         let app_handle = tray.app_handle();
                         if let Some(pop) = app_handle.get_webview_window("popover") {
                             if pop.is_visible().unwrap_or(false) {
                                 hide_popover_window(app_handle);
                             } else {
-                                let (rx, ry) = match rect.position {
-                                    tauri::Position::Physical(p) => (p.x, p.y),
-                                    tauri::Position::Logical(p) => (p.x as i32, p.y as i32),
-                                };
-                                let (rw, rh) = match rect.size {
-                                    tauri::Size::Physical(s) => (s.width as i32, s.height as i32),
-                                    tauri::Size::Logical(s) => (s.width as i32, s.height as i32),
-                                };
-                                let pop_w = pop
-                                    .outer_size()
-                                    .map(|s| s.width as i32)
-                                    .unwrap_or(380);
-                                let x = (rx + rw / 2 - pop_w / 2).max(8);
-                                let y = ry + rh + 6;
-                                let _ = pop.set_position(PhysicalPosition::new(x, y));
+                                position_popover_near_tray(&pop, rect);
                                 let _ = pop.show();
                                 if !suppress_activation {
                                     let _ = pop.set_focus();
@@ -382,16 +521,25 @@ fn main() -> ExitCode {
                             }
                         }
                     }
+                    TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    } => {
+                        let app_handle = tray.app_handle();
+                        hide_popover_window(app_handle);
+                        show_main_window(app_handle, suppress_activation);
+                    }
+                    _ => {}
                 })
                 .build(app)?;
 
-            // 5. Register Cmd+Shift+Space global shortcut (best-effort; never fatal in headless/test envs)
+            // 5. Register global Quick Add shortcut (macOS: Cmd+Shift+Space, Windows/Linux: Alt+Shift+Space)
             if !suppress_activation {
-                let shortcut = Shortcut::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::Space);
+                let shortcut = Shortcut::new(Some(shortcut_mods), Code::Space);
                 let _ = app.global_shortcut().register(shortcut);
             }
 
-            // 6. Subscribe to live HubService events -> emit "tether-event" & refresh tray title
+            // 6. Subscribe to live HubService events -> emit "tether-event" & refresh tray counts
             let app_handle = app.handle().clone();
             let rt_for_events = Arc::clone(&rt_for_setup);
             let mut rx = rt_for_setup.hub_service.subscribe();
@@ -409,7 +557,8 @@ fn main() -> ExitCode {
                 }
             });
 
-            // 7. Periodic background Apple Reminders bidirectional sync (every 20s when mapped & authorized)
+            // 7. Periodic background Apple Reminders bidirectional sync (macOS only; every 20s when mapped & authorized)
+            #[cfg(target_os = "macos")]
             if std::env::var("TETHER_E2E_ISOLATED").as_deref() != Ok("1") {
                 let app_handle_rem = app.handle().clone();
                 let rt_for_rem = Arc::clone(&rt_for_setup);

@@ -51,6 +51,7 @@ import {
   type TodoTask,
 } from '../types';
 import { statusLabel, t } from '../i18n';
+import { isMacPlatform, isPrimaryModEvent } from '../utils/platform';
 import {
   cleanDisplayHint,
   EmptyIconCircle,
@@ -595,12 +596,12 @@ export const TaskListBoard: React.FC<TaskListBoardProps> = ({
               }
             }}
             onMouseDown={(e) => {
-              if (e.metaKey && e.button === 0 && primarySession) {
+              if (isPrimaryModEvent(e, state.platform) && e.button === 0 && primarySession) {
                 e.preventDefault();
               }
             }}
             onClick={(e) => {
-              if (e.metaKey && e.button === 0 && primarySession) {
+              if (isPrimaryModEvent(e, state.platform) && e.button === 0 && primarySession) {
                 e.preventDefault();
                 e.stopPropagation();
                 onResetCmdPressed();
@@ -941,29 +942,30 @@ export const TaskListBoard: React.FC<TaskListBoardProps> = ({
               <h1 className="truncate text-[14.5px] font-semibold tracking-tight text-[var(--text-primary)]">
                 {activeProject.name}
               </h1>
-              {activeProjectMapping ? (
-                <button
-                  type="button"
-                  onClick={() => onSyncProjectReminders(activeProject.id)}
-                  title={`${t(lang, 'toolbar.reminders_linked')}: ${activeProjectMapping.reminder_list_name} — ${t(lang, 'toolbar.sync_now')}`}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/[0.09] px-2 py-0.5 text-[11px] font-medium text-emerald-700 transition hover:border-emerald-500/50 dark:text-emerald-300"
-                >
-                  <RefreshCw
-                    className={`h-3 w-3 ${state.reminders?.is_syncing ? 'animate-spin' : ''}`}
-                  />
-                  <span>{t(lang, 'toolbar.reminders_linked')}</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={onOpenRemindersSettings}
-                  title={t(lang, 'toolbar.link_reminders')}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-dashed border-[var(--border-strong)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] transition hover:border-[var(--accent-border)] hover:text-[var(--accent-fg)]"
-                >
-                  <ListChecks className="h-3 w-3" />
-                  <span className="hidden xl:inline">{t(lang, 'toolbar.link_reminders')}</span>
-                </button>
-              )}
+              {isMacPlatform(state.platform) &&
+                (activeProjectMapping ? (
+                  <button
+                    type="button"
+                    onClick={() => onSyncProjectReminders(activeProject.id)}
+                    title={`${t(lang, 'toolbar.reminders_linked')}: ${activeProjectMapping.reminder_list_name} — ${t(lang, 'toolbar.sync_now')}`}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/[0.09] px-2 py-0.5 text-[11px] font-medium text-emerald-700 transition hover:border-emerald-500/50 dark:text-emerald-300"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${state.reminders?.is_syncing ? 'animate-spin' : ''}`}
+                    />
+                    <span>{t(lang, 'toolbar.reminders_linked')}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={onOpenRemindersSettings}
+                    title={t(lang, 'toolbar.link_reminders')}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-dashed border-[var(--border-strong)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] transition hover:border-[var(--accent-border)] hover:text-[var(--accent-fg)]"
+                  >
+                    <ListChecks className="h-3 w-3" />
+                    <span className="hidden xl:inline">{t(lang, 'toolbar.link_reminders')}</span>
+                  </button>
+                ))}
               <button
                 type="button"
                 onClick={() => onEditProject(activeProject)}

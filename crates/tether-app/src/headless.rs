@@ -40,10 +40,11 @@ pub fn run_headless(options: LaunchOptions) -> u8 {
 
         // Register SIGTERM / SIGINT synchronously BEFORE binding the IPC socket so
         // an immediate SIGTERM after the socket appears is always caught cleanly.
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-        let mut sigint =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+        #[cfg(unix)]
+        let (mut sigterm, mut sigint) = (
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok(),
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok(),
+        );
 
         let hub_for_ipc = Arc::clone(&hub);
         let server = IpcServer::new(
@@ -66,6 +67,7 @@ pub fn run_headless(options: LaunchOptions) -> u8 {
             hub_for_init.start_wild_session_polling(2.0);
         });
 
+        #[cfg(unix)]
         tokio::select! {
             _ = async {
                 if let Some(ref mut s) = sigint {
@@ -81,6 +83,10 @@ pub fn run_headless(options: LaunchOptions) -> u8 {
                     std::future::pending::<()>().await;
                 }
             } => {}
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
         }
 
         hub.stop_wild_session_polling();

@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [workspace.dependencies]
@@ -24,3 +24,14 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 tether-core = { path = "crates/tether-core" }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+tauri-winrt-notification = "0.8"

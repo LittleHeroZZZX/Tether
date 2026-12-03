@@ -65,6 +65,51 @@ impl TetherStore {
         Self { database }
     }
 
+    // MARK: - App Settings
+
+    pub const SETTING_AI_NOTIFICATION_SUMMARY: &'static str = "ai_notification_summary";
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, StorageError> {
+        self.database.with_conn(|conn| {
+            let val = conn
+                .query_row(
+                    "SELECT value FROM app_settings WHERE key = ?1;",
+                    params![key],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            Ok(val)
+        })
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), StorageError> {
+        let now = TetherTime::format_iso8601(TetherTime::now());
+        self.database.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO app_settings (key, value, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;",
+                params![key, value, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn is_ai_notification_summary_enabled(&self) -> bool {
+        match self.get_setting(Self::SETTING_AI_NOTIFICATION_SUMMARY) {
+            Ok(Some(v)) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+            _ => true,
+        }
+    }
+
+    pub fn set_ai_notification_summary_enabled(&self, enabled: bool) -> Result<bool, StorageError> {
+        self.set_setting(
+            Self::SETTING_AI_NOTIFICATION_SUMMARY,
+            if enabled { "true" } else { "false" },
+        )?;
+        Ok(enabled)
+    }
+
     // MARK: - Projects
 
     pub fn create_project(&self, project: &Project) -> Result<Project, StorageError> {
@@ -183,6 +228,11 @@ impl TetherStore {
         })
     }
 
+    pub fn list_descendant_task_ids(&self, task_id: &str) -> Result<Vec<String>, StorageError> {
+        self.database
+            .with_conn(|conn| collect_descendant_task_ids_on(conn, task_id))
+    }
+
     pub fn update_task(&self, task: &TodoTask) -> Result<TodoTask, StorageError> {
         let mut valid = task.validated()?;
         self.database.in_transaction(|tx| {
@@ -192,8 +242,13 @@ impl TetherStore {
                     id: valid.id.clone(),
                 });
             };
+            let project_changed = valid.project_id != existing.project_id;
             if let Some(ref pid) = valid.parent_task_id {
-                validate_parent_task_on(tx, &valid.id, pid)?;
+                let parent = validate_parent_task_on(tx, &valid.id, pid)?;
+                if project_changed && parent.project_id != valid.project_id {
+                    // Detach from parent in the old project when explicitly moved to another project
+                    valid.parent_task_id = None;
+                }
             }
             if valid.milestones != existing.milestones {
                 valid.milestones_updated_at = if valid.milestones.trim().is_empty() {
@@ -203,6 +258,18 @@ impl TetherStore {
                 };
             }
             persist_task_on(tx, &valid)?;
+            if project_changed {
+                let descendants = collect_descendant_task_ids_on(tx, &valid.id)?;
+                if !descendants.is_empty() {
+                    let ts_str = TetherTime::format_iso8601(TetherTime::truncate_ms(valid.updated_at));
+                    for child_id in descendants {
+                        tx.execute(
+                            "UPDATE todo_tasks SET project_id = ?1, updated_at = ?2 WHERE id = ?3;",
+                            params![valid.project_id, ts_str, child_id],
+                        )?;
+                    }
+                }
+            }
             Ok(valid)
         })
     }
@@ -264,6 +331,7 @@ impl TetherStore {
                 entity: "TodoTask",
                 id: task_id.to_string(),
             })?;
+            let prev_project_id = task.project_id.clone();
             if let Some(ref pid) = normalized_parent {
                 let parent = validate_parent_task_on(tx, &task.id, pid)?;
                 // Align subtask's project to its parent's project (matching macOS Reminders behavior)
@@ -273,6 +341,18 @@ impl TetherStore {
             task.updated_at = now;
             let valid = task.validated()?;
             persist_task_on(tx, &valid)?;
+            if valid.project_id != prev_project_id {
+                let descendants = collect_descendant_task_ids_on(tx, &valid.id)?;
+                if !descendants.is_empty() {
+                    let ts_str = TetherTime::format_iso8601(TetherTime::truncate_ms(now));
+                    for child_id in descendants {
+                        tx.execute(
+                            "UPDATE todo_tasks SET project_id = ?1, updated_at = ?2 WHERE id = ?3;",
+                            params![valid.project_id, ts_str, child_id],
+                        )?;
+                    }
+                }
+            }
             Ok(valid)
         })
     }
@@ -1263,7 +1343,22 @@ impl TetherStore {
                         }
                     }
                     let normalized_hint = SessionStateMachine::bounded_hint(event.hint.as_deref())
+                        .or_else(|| {
+                            if event.target_state == SessionState::TurnDone {
+                                SessionStateMachine::bounded_hint(
+                                    event.turn_done_output_text.as_deref(),
+                                )
+                            } else {
+                                None
+                            }
+                        })
                         .filter(|s| !s.is_empty());
+                    let trimmed_label = event
+                        .label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.chars().take(120).collect::<String>());
                     let trimmed_ssh = event
                         .ssh_host
                         .as_deref()
@@ -1282,6 +1377,9 @@ impl TetherStore {
                             &ex.extracted_urls,
                             &candidate_urls,
                         ]);
+                        if let Some(lbl) = trimmed_label {
+                            ex.label = lbl;
+                        }
                         if let Some(mode) = event.environment_mode {
                             ex.environment_mode = Some(mode);
                         }
@@ -1311,6 +1409,9 @@ impl TetherStore {
                         s.state = event.target_state;
                         s.extracted_urls = candidate_urls;
                         s.last_hint = normalized_hint.clone().unwrap_or_default();
+                        if let Some(lbl) = trimmed_label {
+                            s.label = lbl;
+                        }
                         s.environment_mode = event.environment_mode;
                         s.ssh_host = trimmed_ssh;
                         s.workspace_path = trimmed_ws;
@@ -2254,6 +2355,32 @@ fn get_task_on(conn: &Connection, id: &str) -> Result<Option<TodoTask>, StorageE
     )
     .optional()?
     .transpose()
+}
+
+fn collect_descendant_task_ids_on(
+    conn: &Connection,
+    root_task_id: &str,
+) -> Result<Vec<String>, StorageError> {
+    let mut visited = HashSet::new();
+    visited.insert(root_task_id.to_string());
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(root_task_id.to_string());
+    let mut descendants = Vec::new();
+
+    while let Some(cur) = queue.pop_front() {
+        let mut stmt = conn.prepare("SELECT id FROM todo_tasks WHERE parent_task_id = ?1;")?;
+        let children: Vec<String> = stmt
+            .query_map(params![cur], |row| row.get::<_, String>(0))?
+            .filter_map(Result::ok)
+            .collect();
+        for cid in children {
+            if visited.insert(cid.clone()) {
+                descendants.push(cid.clone());
+                queue.push_back(cid);
+            }
+        }
+    }
+    Ok(descendants)
 }
 
 fn persist_task_on(conn: &Connection, valid: &TodoTask) -> Result<(), StorageError> {

@@ -4,7 +4,7 @@
 
 # Tether
 
-**面向多 Agent 编程工作流的 macOS 任务与会话中控台**
+**面向多 Agent 编程工作流的跨平台任务与会话中控台（macOS & Windows）**
 
 统一编排 **Codex** 与 **Antigravity** 的任务状态、实时会话、原生通知交接与远程 SSH 工作区 —— 基于 **Rust + Tauri v2 + React** 构建。
 
@@ -17,7 +17,7 @@
     <img src="https://img.shields.io/github/v/release/LittleHeroZZZX/Tether?style=flat-square&color=2563eb" alt="最新版本" />
   </a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20(Sonoma)-000000?style=flat-square&logo=apple&logoColor=white" alt="macOS 14+" />
-  <img src="https://img.shields.io/badge/芯片支持-Apple%20Silicon%20%26%20Intel-1f2937?style=flat-square" alt="Apple Silicon 与 Intel" />
+  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20(x64)-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11" />
   <img src="https://img.shields.io/badge/技术栈-Rust%20%2B%20Tauri%20v2-f97316?style=flat-square&logo=rust&logoColor=white" alt="Rust + Tauri v2" />
 </p>
 
@@ -115,9 +115,13 @@ flowchart LR
 
 ## 安装指南
 
-> **系统要求：** macOS 14.0 (Sonoma) 及以上，同时提供 **Apple Silicon (`aarch64`)** 与 **Intel (`x86_64`)** 原生安装包。
+> **系统要求：** macOS 14.0+（**Apple Silicon `aarch64`** 与 **Intel `x86_64`**）或 Windows 10 / 11（**x64**）。
 
-### 方式一：Homebrew Cask（推荐）
+### Windows（NSIS 安装包）
+
+前往 [**GitHub Releases**](https://github.com/LittleHeroZZZX/Tether/releases/latest) 下载并运行 `Tether_<version>_x64-setup.exe`。安装程序会自动部署 `Tether.exe`、配套的 `tether.exe` CLI/MCP 工具、原生通知与自动更新能力。
+
+### macOS 方式一：Homebrew Cask（推荐）
 
 一行命令安装 `/Applications/Tether.app`，自动处理 macOS 隔离属性，并将 `tether`、`tether-ctl`、`tether-mcp` 自动软链进 `PATH`：
 
@@ -131,7 +135,7 @@ brew install --cask LittleHeroZZZX/tap/tether
 brew upgrade --cask tether
 ```
 
-### 方式二：直接下载 DMG 安装包
+### macOS 方式二：直接下载 DMG 安装包
 
 前往 [**GitHub Releases**](https://github.com/LittleHeroZZZX/Tether/releases/latest) 下载对应芯片架构的安装包：
 
@@ -172,20 +176,21 @@ tether-mcp                     # 启动 stdio MCP Server（由 Tether 自动配�
 
 ## 常用快捷键
 
-| 快捷键 | 功能 |
-| --- | --- |
-| `⌘ ⇧ Space` | 全局呼出「快速录入」悬浮窗 |
-| `⌘ N` | 新建任务 |
-| `⌘ F` | 聚焦搜索任务、进展纪要、标签与会话 |
-| `⌘ + Click` | 快速聚焦跳转到关联的 Antigravity / Codex 窗口 |
+| macOS | Windows | 功能 |
+| --- | --- | --- |
+| `⌘ ⇧ Space` | `Alt + Shift + Space` | 全局呼出「快速录入」悬浮窗 |
+| `⌘ N` | `Ctrl + N` | 新建任务 |
+| `⌘ F` | `Ctrl + F` | 聚焦搜索任务、进展纪要、标签与会话 |
+| `⌘ + Click` | `Ctrl + Click` | 快速聚焦跳转到关联的 Antigravity / Codex 窗口 |
 
 ---
 
 ## 从源码构建
 
-前置依赖：macOS 14+、**Rust (stable)**、**Node.js 20+**、**Xcode Command Line Tools**。
+前置依赖：**Rust (stable)**、**Node.js 20+**（macOS 需 Xcode Command Line Tools；Windows 需 MSVC Build Tools 与 WebView2）。
 
 ```bash
+# macOS
 git clone https://github.com/LittleHeroZZZX/Tether.git
 cd Tether
 
@@ -193,6 +198,11 @@ make build      # 编译前端 + Rust Workspace
 make test       # 运行全量单元测试与集成测试
 make package    # 打包 Tether.app 并安装到 /Applications/Tether.app
 make dmg        # 本地构建 dist/Tether_<version>_<arch>.dmg 与更新包
+```
+
+```powershell
+# Windows (PowerShell)
+./scripts/package_windows.ps1   # 构建前端、tether.exe CLI 及 dist/ 下的 NSIS 安装包
 ```
 
 线上自动发版流程与未来接入 Apple Developer ID 签名/公证说明见 [docs/RELEASING.md](docs/RELEASING.md)。

@@ -4,6 +4,7 @@ import { ArrowUpRight, X } from 'lucide-react';
 import type { AppLanguage } from '../types';
 import { t } from '../i18n';
 import { EASE_SWIFT, SPRING_PILL } from '../motion';
+import { modKeyLabel } from '../utils/platform';
 
 interface CmdJumpTipToastProps {
   lang: AppLanguage;
@@ -58,7 +59,7 @@ export const CmdJumpTipToast: React.FC<CmdJumpTipToastProps> = ({
             <span className="min-w-0 flex-1 leading-snug text-[var(--text-secondary)]">
               <span>{prefix}</span>
               <kbd className="mx-1 inline-flex h-[18px] min-w-[20px] items-center justify-center rounded border border-[var(--accent-border)] bg-[var(--accent-soft)] px-1 font-sans text-[11px] font-semibold leading-none text-[var(--accent-fg)] shadow-[0_1px_0_rgba(37,99,235,0.16)]">
-                ⌘
+                {modKeyLabel()}
               </kbd>
               <span>{suffix}</span>
             </span>

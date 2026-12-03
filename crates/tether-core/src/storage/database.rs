@@ -1,3 +1,4 @@
+use crate::adapters::types::{default_tether_data_dir, expand_tilde, home_directory};
 use crate::storage::migrator::{DatabaseMigrator, Migration, StorageError};
 use rusqlite::{Connection, OpenFlags};
 use std::collections::HashMap;
@@ -8,22 +9,11 @@ pub struct DatabasePathResolver;
 
 impl DatabasePathResolver {
     pub fn expand_tilde(raw: &str, env: &HashMap<String, String>) -> String {
-        if raw == "~" {
-            return Self::home_dir(env).to_string_lossy().to_string();
-        }
-        if let Some(rest) = raw.strip_prefix("~/") {
-            return Self::home_dir(env).join(rest).to_string_lossy().to_string();
-        }
-        raw.to_string()
+        expand_tilde(raw, env)
     }
 
     pub fn home_dir(env: &HashMap<String, String>) -> PathBuf {
-        if let Some(h) = env.get("HOME").map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            return PathBuf::from(h);
-        }
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
+        home_directory(env)
     }
 
     pub fn is_in_memory_path(path: &str) -> bool {
@@ -47,8 +37,8 @@ impl DatabasePathResolver {
             }
             return Self::expand_tilde(env_path, env);
         }
-        Self::home_dir(env)
-            .join("Library/Application Support/Tether/tether.sqlite")
+        default_tether_data_dir(env)
+            .join("tether.sqlite")
             .to_string_lossy()
             .to_string()
     }

@@ -1,5 +1,5 @@
 use crate::adapters::antigravity::{ssh_control_socket_path, ssh_multiplex_args};
-use crate::adapters::types::{ProcessRunning, TokioProcessRunner};
+use crate::adapters::types::{ssh_executable_path, ProcessRunning, TokioProcessRunner};
 use crate::domain::{TetherTime, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -11,7 +11,7 @@ use tokio::process::Command;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-pub const REMOTE_BRIDGE_VERSION: &str = "2";
+pub const REMOTE_BRIDGE_VERSION: &str = "3";
 
 /// Single-file, zero-dependency Python 3 bridge installed on remote SSH hosts at
 /// `~/.tether/tether-bridge.py`.
@@ -25,7 +25,7 @@ pub const REMOTE_BRIDGE_VERSION: &str = "2";
 ///    - Full MCP JSON-RPC 2.0 stdio server (Content-Length & newline framing).
 ///    - Reconnects per tool call with automatic retry so tunnel sleep/wake recovery is seamless.
 pub const TETHER_REMOTE_BRIDGE_PY: &str = r##"#!/usr/bin/env python3
-# tether-bridge-version: 2
+# tether-bridge-version: 3
 import errno
 import fcntl
 import json
@@ -137,6 +137,49 @@ def first_non_empty(candidates):
     return None
 
 
+def extract_last_assistant_reply_from_transcript(transcript_path):
+    if not transcript_path or not isinstance(transcript_path, str):
+        return None
+    candidates = []
+    if os.path.basename(transcript_path) == "transcript_full.jsonl":
+        compact = os.path.join(os.path.dirname(transcript_path), "transcript.jsonl")
+        if os.path.isfile(compact):
+            candidates.append(compact)
+    candidates.append(transcript_path)
+    max_tail = 131072
+    max_chars = 16384
+    for cand in candidates:
+        try:
+            sz = os.path.getsize(cand)
+            with open(cand, "rb") as fp:
+                if sz > max_tail:
+                    fp.seek(sz - max_tail)
+                data = fp.read().decode("utf-8", "replace")
+            for line in reversed(data.splitlines()):
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    entry = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                step_type = entry.get("type") or ""
+                if step_type == "USER_INPUT":
+                    return None
+                role = entry.get("role") or ""
+                if step_type == "PLANNER_RESPONSE" or (isinstance(role, str) and role.lower() == "assistant"):
+                    content = entry.get("content")
+                    if isinstance(content, str):
+                        trimmed = content.strip()
+                        if trimmed:
+                            return trimmed[:max_chars]
+        except Exception:
+            continue
+    return None
+
+
 def run_hook(argv):
     deadline = time.monotonic() + 0.18
     agent = "codex"
@@ -242,11 +285,16 @@ def run_hook(argv):
     if cwd:
         params["cwd"] = cwd
 
+    is_stop_event = event_name.lower() in ("stop", "turn_done")
     last_msg = first_non_empty([
         obj.get("last_assistant_message"),
         obj.get("turn_done_output_text"),
         obj.get("message"),
     ])
+    if not last_msg and is_agy and is_stop_event and (deadline - time.monotonic()) > 0.06:
+        tp = first_non_empty([obj.get("transcriptPath"), obj.get("transcript_path")])
+        if tp:
+            last_msg = extract_last_assistant_reply_from_transcript(tp)
     if last_msg:
         params["last_assistant_message"] = last_msg
 
@@ -256,13 +304,23 @@ def run_hook(argv):
         obj.get("toolName"),
         tool_call.get("name"),
     ])
-    hint = first_non_empty([
-        agy_error,
-        obj.get("hint"),
-        obj.get("notification_type"),
-        obj.get("title"),
-        obj.get("lastUserInput"),
-    ])
+    if is_stop_event:
+        hint = first_non_empty([
+            agy_error,
+            obj.get("hint"),
+            last_msg,
+            obj.get("notification_type"),
+            obj.get("title"),
+            obj.get("lastUserInput"),
+        ])
+    else:
+        hint = first_non_empty([
+            agy_error,
+            obj.get("hint"),
+            obj.get("notification_type"),
+            obj.get("title"),
+            obj.get("lastUserInput"),
+        ])
     if hint:
         params["hint"] = hint
     elif tool_name:
@@ -356,7 +414,7 @@ TOOL_DEFS = [
                         "properties": {
                             "task_id": {"type": "string"},
                             "state": {"type": "string", "enum": ["running", "waiting_input", "blocked", "turn_done", "failed"]},
-                            "hint": {"type": "string"},
+                            "hint": {"type": "string", "description": "Concise 1-sentence plain-text summary shown in Tether desktop notifications (no markdown/XML)."},
                             "urls": {"type": "array", "items": {"type": "string"}},
                             "milestones": {"type": "string"},
                             "milestones_mode": {"type": "string", "enum": ["replace", "append"]},
@@ -364,7 +422,8 @@ TOOL_DEFS = [
                         "required": ["task_id", "state"],
                     },
                 },
-                "hint": {"type": "string"},
+                "hint": {"type": "string", "description": "Concise 1-sentence plain-text summary shown in Tether desktop notifications (no markdown/XML)."},
+                "label": {"type": "string", "description": "Optional short topic title for this session (shown in notification title when unbound)."},
                 "milestones": {"type": "string"},
                 "milestones_mode": {"type": "string", "enum": ["replace", "append"]},
                 "urls": {"type": "array", "items": {"type": "string"}},
@@ -647,6 +706,10 @@ impl RemoteSshBridgeInstaller {
         remote_command: String,
         timeout_ms: u64,
     ) -> Result<crate::adapters::types::ProcessOutput, String> {
+        let ssh_bin = ssh_executable_path();
+        #[cfg(windows)]
+        let use_cm = false;
+        #[cfg(not(windows))]
         let use_cm = self.process_runner.is_production_runner();
         let build = |cm: bool| {
             let mut args = ssh_multiplex_args(host, 5, cm);
@@ -656,7 +719,7 @@ impl RemoteSshBridgeInstaller {
         };
         let first = self
             .process_runner
-            .run("/usr/bin/ssh", &build(use_cm), &self.environment, None, timeout_ms)
+            .run(&ssh_bin, &build(use_cm), &self.environment, None, timeout_ms)
             .await?;
         if use_cm && first.exit_code == 255 {
             let ctl = ssh_control_socket_path(host);
@@ -665,7 +728,7 @@ impl RemoteSshBridgeInstaller {
             }
             return self
                 .process_runner
-                .run("/usr/bin/ssh", &build(true), &self.environment, None, timeout_ms)
+                .run(&ssh_bin, &build(true), &self.environment, None, timeout_ms)
                 .await;
         }
         Ok(first)
@@ -1394,19 +1457,23 @@ impl SshTunnelManager {
 
             // Step 1: Resolve remote $HOME and remove any stale `~/.tether/tether.sock`
             // so `ssh -R` binds reliably even without sshd StreamLocalBindUnlink=yes.
-            let prep = Command::new("/usr/bin/ssh")
-                .args([
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "ConnectTimeout=5",
-                    "-o",
-                    "ControlMaster=no",
-                    &host,
-                    "mkdir -p ~/.tether && rm -f ~/.tether/tether.sock && printf '%s' \"$HOME\"",
-                ])
-                .output()
-                .await;
+            let ssh_bin = ssh_executable_path();
+            let mut prep_cmd = Command::new(&ssh_bin);
+            prep_cmd.args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+            ]);
+            #[cfg(not(windows))]
+            prep_cmd.args(["-o", "ControlMaster=no"]);
+            prep_cmd.args([
+                &host,
+                "mkdir -p ~/.tether && rm -f ~/.tether/tether.sock && printf '%s' \"$HOME\"",
+            ]);
+            #[cfg(windows)]
+            prep_cmd.creation_flags(0x0800_0000);
+            let prep = prep_cmd.output().await;
 
             let remote_home = match prep {
                 Ok(out) if out.status.success() => {
@@ -1455,31 +1522,32 @@ impl SshTunnelManager {
             let forward_spec = format!("{remote_sock}:{local_sock}");
 
             // Step 2: Spawn dedicated reverse-forward SSH process with kill_on_drop(true)
-            let spawn_res = Command::new("/usr/bin/ssh")
-                .args([
-                    "-N",
-                    "-T",
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "ExitOnForwardFailure=yes",
-                    "-o",
-                    "ServerAliveInterval=15",
-                    "-o",
-                    "ServerAliveCountMax=3",
-                    "-o",
-                    "ConnectTimeout=6",
-                    "-o",
-                    "ControlMaster=no",
-                    "-R",
-                    &forward_spec,
-                    &host,
-                ])
+            let mut tunnel_cmd = Command::new(&ssh_bin);
+            tunnel_cmd.args([
+                "-N",
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=3",
+                "-o",
+                "ConnectTimeout=6",
+            ]);
+            #[cfg(not(windows))]
+            tunnel_cmd.args(["-o", "ControlMaster=no"]);
+            tunnel_cmd
+                .args(["-R", &forward_spec, &host])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true)
-                .spawn();
+                .kill_on_drop(true);
+            #[cfg(windows)]
+            tunnel_cmd.creation_flags(0x0800_0000);
+            let spawn_res = tunnel_cmd.spawn();
 
             let mut child = match spawn_res {
                 Ok(c) => c,

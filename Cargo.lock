@@ -4284,6 +4284,7 @@ dependencies = [
  "tether-core",
  "tokio",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4295,6 +4296,7 @@ dependencies = [
  "tempfile",
  "tether-core",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4310,11 +4312,13 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "tauri-winrt-notification",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

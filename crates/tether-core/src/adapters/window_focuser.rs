@@ -3,9 +3,12 @@ use crate::adapters::types::AppWindowControlling;
 use crate::domain::{AgentSession, AgentType, TestActivationGuard, WorkspaceTarget};
 use crate::handoff::dispatcher::SessionFocuser;
 use async_trait::async_trait;
+#[cfg(target_os = "macos")]
 use std::collections::VecDeque;
+#[cfg(target_os = "macos")]
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
 // MARK: - CoreFoundation & ApplicationServices FFI (macOS)
@@ -600,6 +603,186 @@ mod macos_ffi {
     }
 }
 
+#[cfg(windows)]
+mod windows_ffi {
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::{
+        AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetForegroundWindow,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, SetForegroundWindow, ShowWindow, ASFW_ANY, SW_RESTORE,
+    };
+
+    fn process_exe_basename(pid: u32) -> Option<String> {
+        if pid == 0 {
+            return None;
+        }
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let mut buf = [0u16; 1024];
+            let mut size = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size);
+            CloseHandle(handle);
+            if ok == 0 || size == 0 {
+                return None;
+            }
+            let full = String::from_utf16_lossy(&buf[..size as usize]);
+            Path::new(&full)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_ascii_lowercase())
+        }
+    }
+
+    fn window_title(hwnd: HWND) -> String {
+        unsafe {
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return String::new();
+            }
+            let mut buf = vec![0u16; (len as usize) + 1];
+            let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if copied <= 0 {
+                return String::new();
+            }
+            String::from_utf16_lossy(&buf[..copied as usize])
+        }
+    }
+
+    pub fn frontmost_process_name() -> Option<String> {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() {
+                return None;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            process_exe_basename(pid)
+        }
+    }
+
+    struct EnumCollector {
+        lower_hints: Vec<String>,
+        matches: Vec<(HWND, String)>,
+    }
+
+    unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let collector = &mut *(lparam as *mut EnumCollector);
+        let title = window_title(hwnd);
+        if title.trim().is_empty() {
+            return 1;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let exe_name = process_exe_basename(pid).unwrap_or_default();
+        let exe_stem = exe_name.strip_suffix(".exe").unwrap_or(&exe_name);
+        let lower_title = title.to_ascii_lowercase();
+
+        let matched = collector.lower_hints.iter().any(|h| {
+            (!exe_stem.is_empty() && exe_stem.contains(h))
+                || (!exe_name.is_empty() && exe_name.contains(h))
+                || lower_title.contains(h)
+        });
+        if matched {
+            collector.matches.push((hwnd, title));
+        }
+        1
+    }
+
+    fn find_matching_windows(name_hints: &[String]) -> Vec<(HWND, String)> {
+        let lower_hints: Vec<String> = name_hints
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        if lower_hints.is_empty() {
+            return Vec::new();
+        }
+        let mut collector = EnumCollector {
+            lower_hints,
+            matches: Vec::new(),
+        };
+        unsafe {
+            EnumWindows(
+                Some(enum_windows_proc),
+                &mut collector as *mut EnumCollector as LPARAM,
+            );
+        }
+        collector.matches
+    }
+
+    fn focus_hwnd(hwnd: HWND) -> bool {
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let fg_hwnd = GetForegroundWindow();
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if !fg_hwnd.is_null() {
+                GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
+            } else {
+                0
+            };
+            let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+
+            let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let attached_target =
+                target_tid != 0 && target_tid != cur_tid && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+
+            let _ = BringWindowToTop(hwnd);
+            let focused = SetForegroundWindow(hwnd) != 0;
+
+            if attached_target {
+                let _ = AttachThreadInput(cur_tid, target_tid, 0);
+            }
+            if attached_fg {
+                let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+            }
+            focused
+        }
+    }
+
+    pub fn activate_by_hints(name_hints: &[String]) -> bool {
+        let windows = find_matching_windows(name_hints);
+        let Some((hwnd, _)) = windows.first() else {
+            return false;
+        };
+        focus_hwnd(*hwnd)
+    }
+
+    pub fn raise_by_title(name_hints: &[String], title_candidates: &[String]) -> bool {
+        let windows = find_matching_windows(name_hints);
+        if windows.is_empty() {
+            return false;
+        }
+        if !title_candidates.is_empty() {
+            let lower_cands: Vec<String> = title_candidates
+                .iter()
+                .map(|c| c.trim().to_ascii_lowercase())
+                .filter(|c| !c.is_empty())
+                .collect();
+            for (hwnd, title) in &windows {
+                let lt = title.to_ascii_lowercase();
+                if lower_cands.iter().any(|c| lt.contains(c)) {
+                    return focus_hwnd(*hwnd);
+                }
+            }
+        }
+        focus_hwnd(windows[0].0)
+    }
+}
+
 pub fn is_agent_app_frontmost(agent_type: AgentType) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -613,7 +796,17 @@ pub fn is_agent_app_frontmost(agent_type: AgentType) -> bool {
         }
         false
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        if let Some(exe) = windows_ffi::frontmost_process_name() {
+            return match agent_type {
+                AgentType::Codex => exe.contains("codex"),
+                AgentType::Antigravity => exe.contains("antigravity"),
+            };
+        }
+        false
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
     {
         let _ = agent_type;
         false
@@ -649,6 +842,7 @@ impl MacOsAppWindowController {
         }
     }
 
+    #[cfg(target_os = "macos")]
     async fn raise_window_via_applescript(process_name: &str, candidates: &[String]) -> bool {
         let esc = |s: &str| {
             s.replace('\\', "\\\\")
@@ -713,7 +907,15 @@ impl AppWindowControlling for MacOsAppWindowController {
             };
             macos_ffi::activate_app_by_pid(app.pid)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            let _ = bundle_identifier;
+            let hints = name_hints.to_vec();
+            tokio::task::spawn_blocking(move || windows_ffi::activate_by_hints(&hints))
+                .await
+                .unwrap_or(false)
+        }
+        #[cfg(all(not(target_os = "macos"), not(windows)))]
         {
             let _ = (bundle_identifier, name_hints);
             false
@@ -761,7 +963,15 @@ impl AppWindowControlling for MacOsAppWindowController {
             }
             activated
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            let _ = (bundle_identifier, self.enable_applescript_fallback);
+            let hints = name_hints.to_vec();
+            tokio::task::spawn_blocking(move || windows_ffi::raise_by_title(&hints, &normalized))
+                .await
+                .unwrap_or(false)
+        }
+        #[cfg(all(not(target_os = "macos"), not(windows)))]
         {
             let _ = (bundle_identifier, name_hints, normalized);
             false

@@ -4,7 +4,9 @@ use crate::state_machine::ActionActor;
 use crate::storage::TetherStore;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "macos")]
 use std::ffi::{CStr, CString};
+#[cfg(target_os = "macos")]
 use std::os::raw::c_char;
 use std::sync::{Arc, Mutex};
 
@@ -30,7 +32,12 @@ pub fn macos_accessibility_trusted() -> bool {
     {
         unsafe { tether_ax_is_trusted() != 0 }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        // Windows does not require an OS-level Accessibility permission toggle for Win32 window focus.
+        true
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
     {
         false
     }
@@ -427,11 +434,11 @@ impl RemindersSyncService {
         }
     }
 
-    pub fn delete_reminder_by_id(&self, reminder_id: &str, list_id: &str) {
+    pub fn delete_reminder_by_id(&self, reminder_id: &str, list_id: &str) -> bool {
         if self.backend.auth_status() != RemindersAuthStatus::Authorized {
-            return;
+            return false;
         }
-        let _ = self.backend.delete_reminder(reminder_id, list_id);
+        self.backend.delete_reminder(reminder_id, list_id).is_ok()
     }
 
     pub fn sync_all(&self, hub_service: &HubService) -> RemindersSyncResult {
@@ -612,7 +619,24 @@ impl RemindersSyncService {
                     linked_task_ids.insert(task.id.clone());
                     let _ = hub_service.store.delete_reminders_task_link(&link.task_id);
                 }
-                (None, Some(_)) | (None, None) => {
+                (None, Some(rem)) => {
+                    // Task was moved out of this project (or deleted in Tether).
+                    // Mark reminder as handled so Step 3 never re-imports a duplicate back into this project,
+                    // and delete the stale reminder from the old Reminders list.
+                    linked_rem_ids.insert(rem.id.clone());
+                    match self.backend.delete_reminder(&rem.id, &mapping.reminder_list_id) {
+                        Ok(_) => {
+                            let _ = hub_service.store.delete_reminders_task_link(&link.task_id);
+                        }
+                        Err(err) => {
+                            result.errors.push(format!(
+                                "Failed to remove moved/deleted reminder '{}': {}",
+                                rem.title, err
+                            ));
+                        }
+                    }
+                }
+                (None, None) => {
                     let _ = hub_service.store.delete_reminders_task_link(&link.task_id);
                 }
             }
@@ -622,6 +646,17 @@ impl RemindersSyncService {
         for task in &tasks {
             if linked_task_ids.contains(&task.id) || task.status == TaskStatus::Archived {
                 continue;
+            }
+            // If this task was moved from another mapped project and this target project
+            // happens to sync before the source project, remove the stale reminder from
+            // the previous list before replacing the task link.
+            if let Ok(Some(old_link)) = hub_service.store.get_reminders_task_link_by_task(&task.id) {
+                if old_link.reminder_list_id != mapping.reminder_list_id {
+                    let _ = self
+                        .backend
+                        .delete_reminder(&old_link.reminder_id, &old_link.reminder_list_id);
+                    let _ = hub_service.store.delete_reminders_task_link(&task.id);
+                }
             }
             let tether_done = task.status == TaskStatus::Done;
             let draft = ReminderItem {

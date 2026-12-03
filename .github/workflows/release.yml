@@ -139,9 +139,82 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  build-windows:
+    name: Build Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ inputs.version }}" ]]; then
+            RAW_VER="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            RAW_VER="${GITHUB_REF_NAME}"
+          else
+            RAW_VER="$(awk -F'"' '/^\[workspace\.package\]/{in_sec=1; next} /^\[/{in_sec=0} in_sec && /^version[[:space:]]*=/{print $2; exit}' Cargo.toml)"
+          fi
+          VERSION="${RAW_VER#v}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: ${VERSION} (tag v${VERSION})"
+
+      - name: Sync version files to release version
+        shell: bash
+        run: ./scripts/bump_version.sh "${{ steps.ver.outputs.version }}"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Setup Rust (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-x86_64-pc-windows-msvc
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+
+      - name: Run unit tests (Windows x64)
+        run: cargo test --workspace
+
+      - name: Package Windows NSIS Installer & Updater Signature
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          ./scripts/package_windows.ps1 `
+            -Target "x86_64-pc-windows-msvc" `
+            -Version "${{ steps.ver.outputs.version }}" `
+            -OutDir "dist" `
+            -SkipFrontend
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tether-windows-x64
+          path: dist/*
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release & Update Homebrew Tap
-    needs: build-macos
+    needs: [build-macos, build-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -162,10 +235,10 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
 
-      - name: Download macOS artifacts
+      - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: tether-macos-*
+          pattern: tether-*
           path: release-assets
           merge-multiple: true
 
@@ -176,8 +249,12 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           cd release-assets
-          sha256sum Tether_${VERSION}_aarch64.dmg Tether_${VERSION}_x86_64.dmg \
-            Tether_${VERSION}_aarch64.app.tar.gz Tether_${VERSION}_x86_64.app.tar.gz > SHA256SUMS.txt
+          sha256sum \
+            Tether_${VERSION}_aarch64.dmg \
+            Tether_${VERSION}_x86_64.dmg \
+            Tether_${VERSION}_aarch64.app.tar.gz \
+            Tether_${VERSION}_x86_64.app.tar.gz \
+            Tether_${VERSION}_x64-setup.exe > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
           python3 - <<'PY'
@@ -192,13 +269,16 @@ jobs:
           base_url = f"https://github.com/{repo}/releases/download/{tag}"
 
           platforms = {}
-          for tauri_target, arch in [("darwin-aarch64", "aarch64"), ("darwin-x86_64", "x86_64")]:
-              tar_name = f"Tether_{version}_{arch}.app.tar.gz"
-              sig_path = pathlib.Path(f"{tar_name}.sig")
+          for tauri_target, asset_name in [
+              ("darwin-aarch64", f"Tether_{version}_aarch64.app.tar.gz"),
+              ("darwin-x86_64", f"Tether_{version}_x86_64.app.tar.gz"),
+              ("windows-x86_64", f"Tether_{version}_x64-setup.exe"),
+          ]:
+              sig_path = pathlib.Path(f"{asset_name}.sig")
               if sig_path.exists():
                   platforms[tauri_target] = {
                       "signature": sig_path.read_text(encoding="utf-8").strip(),
-                      "url": f"{base_url}/{tar_name}",
+                      "url": f"{base_url}/{asset_name}",
                   }
 
           if platforms:
@@ -226,10 +306,11 @@ jobs:
         run: |
           NOTES_FILE="$(mktemp)"
           cat > "$NOTES_FILE" <<EOF
-          ## Install Tether v${VERSION} on macOS
+          ## Install Tether v${VERSION}
 
-          ### Recommended: Homebrew (auto-installs \`tether\` / \`tether-ctl\` / \`tether-mcp\` CLI)
+          ### macOS (Apple Silicon & Intel)
 
+          **Recommended: Homebrew** (auto-installs \`tether\` / \`tether-ctl\` / \`tether-mcp\` CLI):
           \`\`\`bash
           brew install --cask LittleHeroZZZX/tap/tether
           \`\`\`
@@ -239,8 +320,7 @@ jobs:
           brew upgrade --cask tether
           \`\`\`
 
-          ### Direct DMG Download
-
+          **Direct DMG Download:**
           - **Apple Silicon (M1 / M2 / M3 / M4):** \`Tether_${VERSION}_aarch64.dmg\`
           - **Intel Mac:** \`Tether_${VERSION}_x86_64.dmg\`
 
@@ -249,6 +329,11 @@ jobs:
           > xattr -cr /Applications/Tether.app
           > \`\`\`
           > (Homebrew installs clear this automatically.)
+
+          ### Windows (Windows 10 / 11 x64)
+
+          Download and run the NSIS installer (bundles both \`Tether.exe\` and companion \`tether.exe\` CLI/MCP binary):
+          - **Windows x64:** \`Tether_${VERSION}_x64-setup.exe\`
           EOF
 
           if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then

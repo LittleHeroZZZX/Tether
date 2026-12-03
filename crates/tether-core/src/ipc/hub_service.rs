@@ -403,6 +403,8 @@ impl HubService {
                             wild.state,
                             SessionState::TurnDone | SessionState::Running
                         );
+                        evt.preserve_existing_hint_on_same_state =
+                            wild.state == SessionState::TurnDone;
                         evt.hint = (!wild.last_hint.is_empty()).then(|| wild.last_hint.clone());
                         evt.environment_mode = Some(wild.environment_mode);
                         evt.ssh_host = wild.ssh_host.clone();
@@ -1438,6 +1440,22 @@ impl HubService {
                 Ok(serde_json::to_value(st)?)
             }
 
+            "get_app_settings" => Ok(json!({
+                "ai_notification_summary": self.store.is_ai_notification_summary_enabled()
+            })),
+
+            "set_app_settings" => {
+                if let Some(enabled) = params
+                    .get("ai_notification_summary")
+                    .and_then(Value::as_bool)
+                {
+                    self.store.set_ai_notification_summary_enabled(enabled)?;
+                }
+                Ok(json!({
+                    "ai_notification_summary": self.store.is_ai_notification_summary_enabled()
+                }))
+            }
+
             other => Err(HubServiceError::UnknownMethod(other.to_string())),
         }
     }
@@ -1488,6 +1506,7 @@ impl HubService {
         let mut evt = SessionStateEvent::new(agent_type, external_session_id.clone(), target_state);
         evt.preserve_blocked =
             hook_event_preserves_blocked(&event_name, params, &payload_json);
+        evt.preserve_existing_hint_on_same_state = target_state == SessionState::TurnDone;
         evt.hint = hint;
         evt.extracted_urls = explicit_urls;
         evt.turn_done_output_text = last_msg;
@@ -1580,7 +1599,12 @@ impl HubService {
             .get("bound")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if !bound || !is_injectable_event {
+        let prompt = context_info
+            .get("context_prompt")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if !is_injectable_event || prompt.is_empty() {
             return json!({
                 "bound": bound,
                 "should_inject": false,
@@ -1588,12 +1612,6 @@ impl HubService {
                 "bound_tasks": context_info.get("bound_tasks").cloned().unwrap_or_else(|| json!([]))
             });
         }
-
-        let prompt = context_info
-            .get("context_prompt")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
         let signature = context_info
             .get("signature")
             .and_then(Value::as_str)
@@ -1601,7 +1619,7 @@ impl HubService {
             .to_string();
 
         // For Antigravity, systemMessage persists in trajectory across turns, so only inject
-        // when the binding signature changes (or on SessionStart).
+        // when the binding/settings signature changes (or on SessionStart).
         // For Codex, UserPromptSubmit additionalContext is per-turn, so inject on every UserPromptSubmit/SessionStart.
         let should_inject = if agent_type == AgentType::Antigravity {
             let key = SessionLookupKey::new(agent_type, external_session_id);
@@ -1619,7 +1637,7 @@ impl HubService {
         };
 
         json!({
-            "bound": true,
+            "bound": bound,
             "should_inject": should_inject && !prompt.is_empty(),
             "context_prompt": prompt,
             "bound_tasks": context_info.get("bound_tasks").cloned().unwrap_or_else(|| json!([]))
@@ -1717,19 +1735,43 @@ impl HubService {
         }
 
         let bound = !bound_tasks_json.is_empty();
+        let ai_notif_summary = self.store.is_ai_notification_summary_enabled();
         let multi_hint = if bound_tasks_json.len() > 1 {
             " Multiple tasks share this conversation: pass `task_id` or `task_updates` in `tether_report_status` / `tether_update_milestones` to update tasks independently; omit `task_id` in `tether_report_status` to update all of them together."
         } else {
             ""
         };
+        let notif_summary_suffix = if ai_notif_summary {
+            " Before finishing your final response (or when pausing for human input/approval), call `tether_report_status` with `state` (\"turn_done\", \"waiting_input\", \"blocked\", or \"failed\") and a concise 1-sentence plain-text `hint` (no markdown/XML) summarizing the outcome or decision needed so Tether's desktop notification is immediately human-readable."
+        } else {
+            ""
+        };
         let context_prompt = if bound {
             format!(
-                "[Tether Bound Session] This conversation (agent_type=\"{}\", external_session_id=\"{}\") is tracked in Tether and bound to:\n{}\nYou can call MCP tools `tether_report_status` (states: running, waiting_input, blocked, turn_done, failed — note: 'done' is human-only), `tether_update_milestones`, or `tether_get_session_context` to inspect/update task progress. Use state=\"blocked\" with a short `hint` when waiting long-term on external results (CI, training jobs, reviews) so Tether distinguishes it from active work and preserves it after your reply ends. Use `tether_update_milestones` (or pass `milestones` in `tether_report_status`) to write or revise the task's milestone summary (`milestones`): do NOT wait until the entire task is finished, and do NOT update on every minor step — update primarily at meaningful milestones (e.g. root cause confirmed, design/plan decided, key implementation/experiment results landed, PR/verification ready) so the user always sees a crisp up-to-date milestone record.{}",
+                "[Tether Bound Session] This conversation (agent_type=\"{}\", external_session_id=\"{}\") is tracked in Tether and bound to:\n{}\nYou can call MCP tools `tether_report_status` (states: running, waiting_input, blocked, turn_done, failed — note: 'done' is human-only), `tether_update_milestones`, or `tether_get_session_context` to inspect/update task progress. Use state=\"blocked\" with a short `hint` when waiting long-term on external results (CI, training jobs, reviews) so Tether distinguishes it from active work and preserves it after your reply ends. Use `tether_update_milestones` (or pass `milestones` in `tether_report_status`) to write or revise the task's milestone summary (`milestones`): do NOT wait until the entire task is finished, and do NOT update on every minor step — update primarily at meaningful milestones (e.g. root cause confirmed, design/plan decided, key implementation/experiment results landed, PR/verification ready) so the user always sees a crisp up-to-date milestone record.{}{}",
                 sess.agent_type.as_str(),
                 sess.external_session_id,
                 task_lines.join("\n"),
-                multi_hint
+                multi_hint,
+                notif_summary_suffix
             )
+        } else if ai_notif_summary {
+            format!(
+                "[Tether Notification Summary] This conversation (agent_type=\"{}\", external_session_id=\"{}\") is monitored by Tether for desktop notifications. Before finishing your final response (or pausing for human input/approval), call MCP tool `tether_report_status` with `external_session_id=\"{}\"`, `agent_type=\"{}\"`, `state` (\"turn_done\", \"waiting_input\", or \"failed\"), a concise 1-sentence plain-text `hint` (no markdown/XML) summarizing what you completed or need from the user, and an optional short `label` describing the topic.",
+                sess.agent_type.as_str(),
+                sess.external_session_id,
+                sess.external_session_id,
+                sess.agent_type.as_str(),
+            )
+        } else {
+            String::new()
+        };
+
+        let signature = if bound {
+            sig_parts.push(format!("notif_summary={ai_notif_summary}"));
+            sig_parts.join("|")
+        } else if ai_notif_summary {
+            "unbound|notif_summary=true".to_string()
         } else {
             String::new()
         };
@@ -1739,7 +1781,7 @@ impl HubService {
             "session": sess,
             "bound_tasks": bound_tasks_json,
             "context_prompt": context_prompt,
-            "signature": sig_parts.join("|")
+            "signature": signature
         })
     }
 
@@ -2195,10 +2237,12 @@ impl HubService {
             parse_milestones_mode(params.get("milestones_mode").and_then(Value::as_str))?;
 
         let hint = opt_trimmed_str(params.get("hint"));
+        let label = opt_trimmed_str(params.get("label"));
         let urls = get_str_vec(params.get("urls"));
 
         let mut evt = SessionStateEvent::new(agent_type, external_session_id, validated_state);
         evt.target_task_id = target_task_id.clone();
+        evt.label = label;
         evt.hint = hint;
         evt.extracted_urls = urls;
         evt.environment_mode = environment_mode;
@@ -2944,20 +2988,59 @@ impl HubService {
         {
             return;
         }
+        let mut session = session;
+        if let Some(ref mut sess) = session {
+            if sess.label.trim().is_empty() {
+                let key = SessionLookupKey::new(sess.agent_type, &sess.external_session_id);
+                if let Some(wild) = self.cached_wild_sessions.lock().unwrap().get(&key) {
+                    let wt = wild.title.trim();
+                    if !wt.is_empty()
+                        && wt != "Antigravity Session"
+                        && wt != sess.external_session_id
+                        && !crate::handoff::text_sanitizer::is_raw_uuid(wt)
+                    {
+                        sess.label = wt.to_string();
+                    }
+                }
+            }
+        }
         let resolved_task = task.or_else(|| {
             session
                 .as_ref()
                 .and_then(|s| s.task_id.as_deref())
                 .and_then(|tid| self.store.get_task(tid).ok().flatten())
         });
-        let resolved_project = resolved_task
-            .as_ref()
-            .and_then(|t| t.project_id.as_deref())
-            .and_then(|pid| self.store.get_project(pid).ok().flatten());
         let resolved_target = session
             .as_ref()
             .and_then(|s| s.target_id.as_deref())
-            .and_then(|tid| self.store.get_target(tid).ok().flatten());
+            .and_then(|tid| self.store.get_target(tid).ok().flatten())
+            .or_else(|| {
+                let sess = session.as_ref()?;
+                let ws = sess.workspace_path.as_deref()?.trim().trim_end_matches('/');
+                if ws.is_empty() {
+                    return None;
+                }
+                let ssh = sess
+                    .ssh_host
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let targets = self.store.list_targets(None).ok()?;
+                targets.into_iter().find(|t| {
+                    let t_ws = t.workspace_path.trim().trim_end_matches('/');
+                    let t_ssh = t
+                        .ssh_host
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    t_ws == ws && t_ssh == ssh
+                })
+            });
+        let resolved_project = resolved_task
+            .as_ref()
+            .and_then(|t| t.project_id.as_deref())
+            .or_else(|| resolved_target.as_ref().map(|t| t.project_id.as_str()))
+            .and_then(|pid| self.store.get_project(pid).ok().flatten());
         let resolved_siblings = sibling_sessions.unwrap_or_else(|| {
             resolved_task
                 .as_ref()

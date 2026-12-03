@@ -697,6 +697,12 @@ async function invoke<T = unknown>(method: string, params: Record<string, unknow
       listeners.forEach((fn) => fn({ type: 'state', payload: mockState }));
       return mockState as unknown as T;
     }
+    case 'setAiNotificationSummary': {
+      const enabled = Boolean(params.enabled);
+      mockState = { ...mockState, ai_notification_summary: enabled };
+      listeners.forEach((fn) => fn({ type: 'state', payload: mockState }));
+      return mockState as unknown as T;
+    }
     case 'checkPermissions':
       return mockState as unknown as T;
     case 'requestAccessibilityPermission':
@@ -869,6 +875,8 @@ export const tetherBridge = {
     invoke<{ ok: boolean; auth_status?: string; error?: string | null; state?: AppStatePayload }>(
       'sendTestNotification'
     ),
+  setAiNotificationSummary: (enabled: boolean) =>
+    invoke<AppStatePayload>('setAiNotificationSummary', { enabled }),
   refreshCodexHooksStatus: () => invoke<AppStatePayload>('refreshCodexHooksStatus'),
   installCodexHooks: () => invoke<AppStatePayload>('installCodexHooks'),
   refreshAntigravityHooksStatus: () => invoke<AppStatePayload>('refreshAntigravityHooksStatus'),

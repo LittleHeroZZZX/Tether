@@ -1,15 +1,25 @@
+#[cfg(unix)]
 use crate::ipc::client::{configure_nonblocking_socket, last_errno};
 use crate::ipc::protocol::{IpcError, IpcRequest, IpcResponse};
 use crate::ipc::socket_path::SocketPathResolver;
+#[cfg(unix)]
 use std::ffi::CString;
 use std::future::Future;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::io::FromRawFd;
+#[cfg(unix)]
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(unix)]
+use tokio::net::UnixListener;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::ServerOptions;
+#[cfg(windows)]
+use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 pub type IpcRequestHandler =
@@ -18,7 +28,13 @@ pub type IpcRequestHandler =
 struct ServerRuntimeState {
     shutdown_tx: Option<watch::Sender<bool>>,
     accept_task: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(windows)]
+    tcp_accept_task: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(windows)]
+    loopback_tcp_port: Option<u16>,
+    #[cfg(unix)]
     bound_dev: libc::dev_t,
+    #[cfg(unix)]
     bound_ino: libc::ino_t,
     is_running: bool,
 }
@@ -39,13 +55,35 @@ impl IpcServer {
             state: Mutex::new(ServerRuntimeState {
                 shutdown_tx: None,
                 accept_task: None,
+                #[cfg(windows)]
+                tcp_accept_task: None,
+                #[cfg(windows)]
+                loopback_tcp_port: None,
+                #[cfg(unix)]
                 bound_dev: 0,
+                #[cfg(unix)]
                 bound_ino: 0,
                 is_running: false,
             }),
         }
     }
 
+    /// Local target passed as the right-hand side of `ssh -R <remote_sock>:<local_target>`.
+    /// - On Unix: the local Unix domain socket path directly.
+    /// - On Windows: `127.0.0.1:<ephemeral_port>` because Windows OpenSSH does not reliably
+    ///   reverse-forward remote Unix sockets onto Windows Named Pipes.
+    pub fn ssh_forward_target(&self) -> String {
+        #[cfg(windows)]
+        {
+            let guard = self.state.lock().expect("ipc server mutex poisoned");
+            if let Some(port) = guard.loopback_tcp_port {
+                return format!("127.0.0.1:{port}");
+            }
+        }
+        self.socket_path.clone()
+    }
+
+    #[cfg(unix)]
     pub fn start(&self) -> Result<(), IpcError> {
         let mut guard = self.state.lock().expect("ipc server mutex poisoned");
         if guard.is_running {
@@ -55,8 +93,12 @@ impl IpcServer {
         let addr = SocketPathResolver::make_sockaddr_un(&self.socket_path)?;
         if let Some(parent) = Path::new(&self.socket_path).parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| IpcError::BindFailed(self.socket_path.clone(), e.raw_os_error().unwrap_or(libc::EIO)))?;
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    IpcError::BindFailed(
+                        self.socket_path.clone(),
+                        e.raw_os_error().unwrap_or(libc::EIO),
+                    )
+                })?;
                 let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
             }
         }
@@ -157,6 +199,121 @@ impl IpcServer {
         Ok(())
     }
 
+    #[cfg(windows)]
+    pub fn start(&self) -> Result<(), IpcError> {
+        let mut guard = self.state.lock().expect("ipc server mutex poisoned");
+        if guard.is_running {
+            return Ok(());
+        }
+
+        let pipe_name = SocketPathResolver::windows_pipe_name(&self.socket_path);
+        let first_server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&pipe_name)
+            .map_err(|e| {
+                let code = e.raw_os_error().unwrap_or(1);
+                // ERROR_ACCESS_DENIED (5) or ERROR_PIPE_BUSY (231) when another daemon holds first_pipe_instance
+                if code == 5 || code == 231 {
+                    IpcError::DaemonAlreadyRunning(self.socket_path.clone())
+                } else {
+                    IpcError::BindFailed(self.socket_path.clone(), code)
+                }
+            })?;
+
+        // Bind a local-only ephemeral TCP listener for Windows OpenSSH reverse tunnels
+        // (`ssh -R ~/.tether/tether.sock:127.0.0.1:<port>`).
+        let (tcp_listener, tcp_port) = match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(std_tcp) => {
+                let port = std_tcp.local_addr().ok().map(|a| a.port());
+                let _ = std_tcp.set_nonblocking(true);
+                match TcpListener::from_std(std_tcp) {
+                    Ok(tl) => (Some(tl), port),
+                    Err(_) => (None, None),
+                }
+            }
+            Err(_) => (None, None),
+        };
+
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let handler = Arc::clone(&self.handler);
+        let pipe_name_loop = pipe_name.clone();
+
+        let task = tokio::spawn(async move {
+            let mut server = first_server;
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    conn = server.connect() => {
+                        match conn {
+                            Ok(()) => {
+                                let connected = server;
+                                let h = Arc::clone(&handler);
+                                tokio::spawn(async move {
+                                    handle_connection(connected, h, Self::MAX_LINE_BYTES).await;
+                                });
+                                match ServerOptions::new().create(&pipe_name_loop) {
+                                    Ok(next) => server = next,
+                                    Err(_) => {
+                                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                                        match ServerOptions::new().create(&pipe_name_loop) {
+                                            Ok(next) => server = next,
+                                            Err(_) => break,
+                                        }
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let tcp_task = tcp_listener.map(|listener| {
+            let mut tcp_shutdown_rx = shutdown_tx.subscribe();
+            let tcp_handler = Arc::clone(&self.handler);
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        changed = tcp_shutdown_rx.changed() => {
+                            if changed.is_err() || *tcp_shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        accepted = listener.accept() => {
+                            match accepted {
+                                Ok((stream, _)) => {
+                                    let h = Arc::clone(&tcp_handler);
+                                    tokio::spawn(async move {
+                                        handle_connection(stream, h, Self::MAX_LINE_BYTES).await;
+                                    });
+                                }
+                                Err(_) => {
+                                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+        });
+
+        guard.shutdown_tx = Some(shutdown_tx);
+        guard.accept_task = Some(task);
+        guard.tcp_accept_task = tcp_task;
+        guard.loopback_tcp_port = tcp_port;
+        guard.is_running = true;
+        Ok(())
+    }
+
     pub fn stop(&self) {
         let mut guard = self.state.lock().expect("ipc server mutex poisoned");
         if !guard.is_running {
@@ -169,21 +326,31 @@ impl IpcServer {
         if let Some(task) = guard.accept_task.take() {
             task.abort();
         }
-        // Unlink socket only if it still refers to our bound inode
-        if let Ok(c_path) = CString::new(self.socket_path.as_str()) {
-            let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::lstat(c_path.as_ptr(), &mut st) } == 0
-                && (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK
-                && (guard.bound_ino == 0
-                    || (st.st_dev == guard.bound_dev && st.st_ino == guard.bound_ino))
-            {
-                unsafe {
-                    libc::unlink(c_path.as_ptr());
+        #[cfg(windows)]
+        {
+            if let Some(task) = guard.tcp_accept_task.take() {
+                task.abort();
+            }
+            guard.loopback_tcp_port = None;
+        }
+        #[cfg(unix)]
+        {
+            // Unlink socket only if it still refers to our bound inode
+            if let Ok(c_path) = CString::new(self.socket_path.as_str()) {
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe { libc::lstat(c_path.as_ptr(), &mut st) } == 0
+                    && (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK
+                    && (guard.bound_ino == 0
+                        || (st.st_dev == guard.bound_dev && st.st_ino == guard.bound_ino))
+                {
+                    unsafe {
+                        libc::unlink(c_path.as_ptr());
+                    }
                 }
             }
+            guard.bound_dev = 0;
+            guard.bound_ino = 0;
         }
-        guard.bound_dev = 0;
-        guard.bound_ino = 0;
     }
 }
 
@@ -193,11 +360,10 @@ impl Drop for IpcServer {
     }
 }
 
-async fn handle_connection(
-    mut stream: UnixStream,
-    handler: IpcRequestHandler,
-    max_line_bytes: usize,
-) {
+async fn handle_connection<S>(mut stream: S, handler: IpcRequestHandler, max_line_bytes: usize)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut read_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut chunk = [0u8; 16_384];
 
@@ -279,7 +445,10 @@ async fn dispatch_frame(frame: &[u8], handler: &IpcRequestHandler) -> IpcRespons
     }
 }
 
-async fn write_response(stream: &mut UnixStream, resp: &IpcResponse) -> Result<(), std::io::Error> {
+async fn write_response<S>(stream: &mut S, resp: &IpcResponse) -> Result<(), std::io::Error>
+where
+    S: AsyncWrite + Unpin,
+{
     let mut encoded = serde_json::to_vec(resp).unwrap_or_else(|_| {
         b"{\"id\":\"\",\"ok\":false,\"error\":\"Failed to encode IPC response\"}".to_vec()
     });
@@ -288,12 +457,14 @@ async fn write_response(stream: &mut UnixStream, resp: &IpcResponse) -> Result<(
     stream.flush().await
 }
 
+#[cfg(unix)]
 enum ProbeResult {
     ActiveDaemon,
     Stale,
     Error(i32),
 }
 
+#[cfg(unix)]
 fn prepare_socket_path_for_bind(socket_path: &str) -> Result<(), IpcError> {
     let c_path = CString::new(socket_path)
         .map_err(|_| IpcError::BindFailed(socket_path.to_string(), libc::EINVAL))?;
@@ -333,6 +504,7 @@ fn prepare_socket_path_for_bind(socket_path: &str) -> Result<(), IpcError> {
     }
 }
 
+#[cfg(unix)]
 fn probe_existing_socket(socket_path: &str, timeout_ms: i32) -> ProbeResult {
     let Ok(addr) = SocketPathResolver::make_sockaddr_un(socket_path) else {
         return ProbeResult::Error(libc::ENAMETOOLONG);

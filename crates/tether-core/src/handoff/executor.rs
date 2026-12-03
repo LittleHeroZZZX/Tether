@@ -1,9 +1,11 @@
 use crate::domain::*;
 use crate::handoff::dispatcher::*;
 use crate::handoff::resolver::*;
+use crate::handoff::text_sanitizer::{format_notification_hint, is_raw_uuid};
 use crate::handoff::url_extractor::UrlExtractor;
 use async_trait::async_trait;
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -83,31 +85,91 @@ impl HandoffExecutor {
         }
     }
 
-    fn title(trigger: HandoffTrigger, context: &HandoffContext) -> String {
-        let base = context
+    fn agent_display_name(context: &HandoffContext) -> &'static str {
+        match context.session.as_ref().map(|s| s.agent_type) {
+            Some(AgentType::Antigravity) => "Antigravity",
+            Some(AgentType::Codex) => "Codex",
+            None => "Agent",
+        }
+    }
+
+    fn meaningful_label(raw: &str) -> Option<&str> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "Antigravity Session" || is_raw_uuid(trimmed) {
+            None
+        } else {
+            Some(trimmed)
+        }
+    }
+
+    fn workspace_basename(path: &str) -> Option<&str> {
+        let trimmed = path.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return None;
+        }
+        Path::new(trimmed)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    fn is_generic_workspace_name(name: &str) -> bool {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "workspace" | "home" | "root" | "app" | "src" | "tmp" | "users" | "var"
+        )
+    }
+
+    fn subject(context: &HandoffContext) -> String {
+        if let Some(t) = context
             .task
             .as_ref()
             .map(|t| t.title.trim())
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                context
-                    .session
-                    .as_ref()
-                    .map(|s| s.label.trim())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            })
-            .or_else(|| {
-                context
-                    .project
-                    .as_ref()
-                    .map(|p| p.name.trim())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| "Tether".to_string());
+        {
+            return t.to_string();
+        }
+        if let Some(lbl) = context
+            .session
+            .as_ref()
+            .and_then(|s| Self::meaningful_label(&s.label))
+        {
+            return lbl.to_string();
+        }
+        if let Some(p) = context
+            .project
+            .as_ref()
+            .map(|p| p.name.trim())
+            .filter(|s| !s.is_empty())
+        {
+            return p.to_string();
+        }
+        let ws_base = context
+            .session
+            .as_ref()
+            .and_then(|s| s.workspace_path.as_deref())
+            .and_then(Self::workspace_basename);
+        if let Some(base) = ws_base.filter(|b| !Self::is_generic_workspace_name(b)) {
+            return base.to_string();
+        }
+        if let Some(host) = context
+            .session
+            .as_ref()
+            .and_then(|s| s.ssh_host.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return host.to_string();
+        }
+        if let Some(base) = ws_base {
+            return base.to_string();
+        }
+        Self::agent_display_name(context).to_string()
+    }
 
+    fn title(trigger: HandoffTrigger, context: &HandoffContext) -> String {
+        let base = Self::subject(context);
         let prefix = match trigger {
             HandoffTrigger::OnWaitingInput => "待介入",
             HandoffTrigger::OnSessionFailed => "会话失败",
@@ -118,94 +180,103 @@ impl HandoffExecutor {
     }
 
     fn subtitle(trigger: HandoffTrigger, context: &HandoffContext) -> String {
-        let agent = match context.session.as_ref().map(|s| s.agent_type) {
-            Some(AgentType::Antigravity) => "Antigravity",
-            Some(AgentType::Codex) => "Codex",
-            None => "Agent",
-        };
-        let trigger_text = match trigger {
-            HandoffTrigger::OnWaitingInput => "等待人工输入/确认",
-            HandoffTrigger::OnTurnDone => "单轮执行完成",
-            HandoffTrigger::OnAllSessionsDone => "全部会话已完成，可验收",
-            HandoffTrigger::OnSessionFailed => "会话执行失败",
-        };
-        if let Some(proj) = context.project.as_ref().filter(|p| !p.name.is_empty()) {
-            format!("{} · {} · {}", proj.name, agent, trigger_text)
-        } else {
-            format!("{agent} · {trigger_text}")
-        }
-    }
-
-    fn body(trigger: HandoffTrigger, context: &HandoffContext) -> String {
+        let subject = Self::subject(context);
+        let agent = Self::agent_display_name(context);
         let mut parts: Vec<String> = Vec::new();
+
         if let Some(proj) = context
             .project
             .as_ref()
             .map(|p| p.name.trim())
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && *s != subject)
         {
             parts.push(proj.to_string());
         }
+
         if let Some(sess) = context.session.as_ref() {
-            let agent = match sess.agent_type {
-                AgentType::Antigravity => "Antigravity",
-                AgentType::Codex => "Codex",
-            };
-            if let Some(host) = sess
+            let ssh_host = sess
                 .ssh_host
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                parts.push(format!("{agent} (SSH: {host})"));
-            } else {
+                .filter(|s| !s.is_empty());
+            let ws_path = sess
+                .workspace_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if let Some(host) = ssh_host {
+                if host != subject {
+                    parts.push(format!("{agent} (SSH: {host})"));
+                } else if let Some(ws) = ws_path {
+                    parts.push(format!("{agent} · {ws}"));
+                } else {
+                    parts.push(format!("{agent} (SSH)"));
+                }
+            } else if agent != subject {
                 parts.push(agent.to_string());
             }
-            let lbl = sess.label.trim();
-            let task_title = context
-                .task
-                .as_ref()
-                .map(|t| t.title.trim())
-                .unwrap_or("");
-            if !lbl.is_empty() && lbl != task_title {
-                parts.push(format!("会话「{lbl}」"));
+
+            if let Some(lbl) = Self::meaningful_label(&sess.label) {
+                let proj_name = context
+                    .project
+                    .as_ref()
+                    .map(|p| p.name.trim())
+                    .unwrap_or("");
+                if lbl != subject && lbl != proj_name {
+                    parts.push(lbl.to_string());
+                }
             }
+        } else if agent != subject {
+            parts.push(agent.to_string());
         }
 
-        let summary = match trigger {
-            HandoffTrigger::OnWaitingInput => "需要你审批、授权或补充输入",
-            HandoffTrigger::OnSessionFailed => "执行出错中断，需要查看处理",
-            HandoffTrigger::OnAllSessionsDone => "全部关联会话已完成，可以验收",
-            HandoffTrigger::OnTurnDone => "本轮执行已结束",
-        };
-
-        let header = if parts.is_empty() {
-            summary.to_string()
+        if !parts.is_empty() {
+            parts.join(" · ")
         } else {
-            format!("{} — {}", parts.join(" · "), summary)
-        };
+            match trigger {
+                HandoffTrigger::OnWaitingInput => "等待人工输入/确认".to_string(),
+                HandoffTrigger::OnTurnDone => "单轮执行完成".to_string(),
+                HandoffTrigger::OnAllSessionsDone => "全部会话已完成，可验收".to_string(),
+                HandoffTrigger::OnSessionFailed => "会话执行失败".to_string(),
+            }
+        }
+    }
 
-        if let Some(hint) = context
+    fn body(trigger: HandoffTrigger, context: &HandoffContext) -> String {
+        let subject = Self::subject(context);
+        let task_title = context
+            .task
+            .as_ref()
+            .map(|t| t.title.trim())
+            .unwrap_or("");
+        let sess_label = context
             .session
             .as_ref()
-            .map(|s| s.last_hint.trim())
-            .filter(|h| !h.is_empty())
+            .map(|s| s.label.trim())
+            .unwrap_or("");
+
+        if let Some(raw_hint) = context
+            .session
+            .as_ref()
+            .map(|s| s.last_hint.as_str())
         {
-            let task_title = context
-                .task
-                .as_ref()
-                .map(|t| t.title.trim())
-                .unwrap_or("");
-            let sess_label = context
-                .session
-                .as_ref()
-                .map(|s| s.label.trim())
-                .unwrap_or("");
-            if hint != task_title && hint != sess_label {
-                return format!("{header}\n{hint}");
+            let clean_hint = format_notification_hint(raw_hint, 220);
+            if !clean_hint.is_empty()
+                && clean_hint != subject
+                && clean_hint != task_title
+                && clean_hint != sess_label
+            {
+                return clean_hint;
             }
         }
-        header
+
+        match trigger {
+            HandoffTrigger::OnWaitingInput => "需要你审批、授权或补充输入".to_string(),
+            HandoffTrigger::OnSessionFailed => "执行出错中断，需要查看处理".to_string(),
+            HandoffTrigger::OnAllSessionsDone => "全部关联会话已完成，可以验收".to_string(),
+            HandoffTrigger::OnTurnDone => "本轮执行已结束，可点击查看结果".to_string(),
+        }
     }
 }
 

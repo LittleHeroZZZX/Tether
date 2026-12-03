@@ -73,6 +73,11 @@ impl DatabaseMigrator {
                 name: "todo_task_milestones",
                 sql: Self::V6_TODO_TASK_MILESTONES_SQL,
             },
+            Migration {
+                version: 7,
+                name: "app_settings",
+                sql: Self::V7_APP_SETTINGS_SQL,
+            },
         ]
     }
 
@@ -484,5 +489,14 @@ impl DatabaseMigrator {
 
     ALTER TABLE todo_tasks
         ADD COLUMN milestones_updated_at TEXT NULL;
+    "#;
+
+    pub const V7_APP_SETTINGS_SQL: &'static str = r#"
+    -- Key-value store for persistent app-level behavioral switches
+    CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
     "#;
 }

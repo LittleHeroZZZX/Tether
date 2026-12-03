@@ -18,7 +18,8 @@ fi
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-python3 - "$NEW_VERSION" <<'PY'
+PYTHON_BIN="$(command -v python3 || command -v python)"
+"$PYTHON_BIN" - "$NEW_VERSION" <<'PY'
 import json
 import pathlib
 import re

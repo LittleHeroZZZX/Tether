@@ -1,10 +1,11 @@
-use crate::adapters::types::{expand_tilde, home_directory};
+use crate::adapters::types::{atomic_replace_file, expand_tilde, home_directory, is_executable_file};
 use crate::domain::{format_backup_timestamp, new_uuid, TetherTime, Timestamp};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -115,19 +116,36 @@ impl CodexHooksInstaller {
             push_candidate(PathBuf::from(exe));
         }
         if let Some(a0) = arg0.filter(|s| !s.is_empty()) {
-            if a0.contains('/') {
+            if a0.contains('/') || a0.contains('\\') {
                 push_candidate(PathBuf::from(a0));
             } else if let Some(pe) = path_env {
-                for entry in pe.split(':') {
-                    let dir = if entry.is_empty() { "." } else { entry };
-                    let cand = Path::new(dir).join(a0);
+                for dir in std::env::split_paths(pe) {
+                    let base = if dir.as_os_str().is_empty() {
+                        PathBuf::from(".")
+                    } else {
+                        dir
+                    };
+                    let cand = base.join(a0);
                     if is_executable(&cand) {
                         push_candidate(cand);
                         break;
                     }
+                    #[cfg(windows)]
+                    {
+                        let cand_exe = base.join(format!("{a0}.exe"));
+                        if is_executable(&cand_exe) {
+                            push_candidate(cand_exe);
+                            break;
+                        }
+                    }
                 }
             }
         }
+
+        #[cfg(windows)]
+        const TETHER_BIN_NAME: &str = "tether.exe";
+        #[cfg(not(windows))]
+        const TETHER_BIN_NAME: &str = "tether";
 
         for exe_path in &candidates {
             let Some(dir) = exe_path.parent() else {
@@ -135,18 +153,34 @@ impl CodexHooksInstaller {
             };
             // Prefer Contents/Helpers/tether when invoked from Tether.app/Contents/MacOS/{Tether,tether-ctl,...}
             if let Some(contents) = dir.parent() {
-                let helpers_cand = contents.join("Helpers/tether");
-                if is_exact_case_executable(&helpers_cand, "tether") {
+                let helpers_cand = contents.join("Helpers").join(TETHER_BIN_NAME);
+                if is_exact_case_executable(&helpers_cand, TETHER_BIN_NAME) {
                     return helpers_cand.to_string_lossy().to_string();
+                }
+            }
+            #[cfg(windows)]
+            {
+                // On Windows, NSIS installs `Tether.exe` and `tether.exe` side-by-side in the app directory
+                // (or `tether.exe` inside a `Helpers` subfolder).
+                let sibling_win = dir.join(TETHER_BIN_NAME);
+                if is_executable(&sibling_win) {
+                    return sibling_win.to_string_lossy().to_string();
+                }
+                let sub_helpers = dir.join("Helpers").join(TETHER_BIN_NAME);
+                if is_executable(&sub_helpers) {
+                    return sub_helpers.to_string_lossy().to_string();
                 }
             }
             let file_name = exe_path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("");
-            if matches!(file_name, "tether" | "tether-ctl" | "tether-mcp") {
-                let sibling = dir.join("tether");
-                if is_exact_case_executable(&sibling, "tether") {
+            if matches!(
+                file_name,
+                "tether" | "tether-ctl" | "tether-mcp" | "tether.exe" | "tether-ctl.exe" | "tether-mcp.exe"
+            ) {
+                let sibling = dir.join(TETHER_BIN_NAME);
+                if is_exact_case_executable(&sibling, TETHER_BIN_NAME) {
                     return sibling.to_string_lossy().to_string();
                 }
             }
@@ -157,24 +191,54 @@ impl CodexHooksInstaller {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("");
-            if matches!(file_name, "tether" | "tether-ctl" | "tether-mcp") && is_executable(exe_path) {
+            if matches!(
+                file_name,
+                "tether" | "tether-ctl" | "tether-mcp" | "tether.exe" | "tether-ctl.exe" | "tether-mcp.exe"
+            ) && is_executable(exe_path)
+            {
                 return exe_path.to_string_lossy().to_string();
             }
         }
 
-        let app_helpers = Path::new("/Applications/Tether.app/Contents/Helpers/tether");
-        if is_exact_case_executable(app_helpers, "tether") {
-            return app_helpers.to_string_lossy().to_string();
+        #[cfg(target_os = "macos")]
+        {
+            let app_helpers = Path::new("/Applications/Tether.app/Contents/Helpers/tether");
+            if is_exact_case_executable(app_helpers, "tether") {
+                return app_helpers.to_string_lossy().to_string();
+            }
+            let app_macos = Path::new("/Applications/Tether.app/Contents/MacOS/tether");
+            if is_exact_case_executable(app_macos, "tether") {
+                return app_macos.to_string_lossy().to_string();
+            }
         }
-        let app_macos = Path::new("/Applications/Tether.app/Contents/MacOS/tether");
-        if is_exact_case_executable(app_macos, "tether") {
-            return app_macos.to_string_lossy().to_string();
+        #[cfg(windows)]
+        {
+            for env_key in ["LOCALAPPDATA", "ProgramFiles", "PROGRAMFILES"] {
+                if let Some(base) = std::env::var_os(env_key).filter(|s| !s.is_empty()) {
+                    for rel in [
+                        Path::new("Tether").join(TETHER_BIN_NAME),
+                        Path::new("Programs").join("Tether").join(TETHER_BIN_NAME),
+                    ] {
+                        let cand = PathBuf::from(&base).join(rel);
+                        if is_executable(&cand) {
+                            return cand.to_string_lossy().to_string();
+                        }
+                    }
+                }
+            }
         }
-        "tether".to_string()
+        TETHER_BIN_NAME.to_string()
     }
 
     pub fn shell_quoted(path: &str) -> String {
-        format!("'{}'", path.replace('\'', "'\\''"))
+        #[cfg(windows)]
+        {
+            format!("\"{}\"", path.replace('"', "\\\""))
+        }
+        #[cfg(not(windows))]
+        {
+            format!("'{}'", path.replace('\'', "'\\''"))
+        }
     }
 
     pub fn expected_command(tether_binary_path: &str, event_name: &str) -> String {
@@ -188,8 +252,10 @@ impl CodexHooksInstaller {
     pub fn is_tether_hook_command(command: &str) -> bool {
         static RE: OnceLock<Regex> = OnceLock::new();
         let re = RE.get_or_init(|| {
-            Regex::new(r#"(?:^|[/\s'"])tether(?:-ctl)?['"]?\s+hook\b[^\n]*--agent(?:=|\s+)codex\b"#)
-                .expect("valid tether hook regex")
+            Regex::new(
+                r#"(?:^|[/\\\s'"])tether(?:-ctl)?(?:\.exe)?['"]?\s+hook\b[^\n]*--agent(?:=|\s+)codex\b"#,
+            )
+            .expect("valid tether hook regex")
         });
         re.is_match(command)
     }
@@ -563,6 +629,7 @@ impl CodexHooksInstaller {
                         backup_url.display()
                     ))
                 })?;
+                #[cfg(unix)]
                 let _ = fs::set_permissions(&backup_url, fs::Permissions::from_mode(0o600));
                 if !backup_url.exists() {
                     return Err(CodexHooksInstallerError::IoFailure(format!(
@@ -589,8 +656,10 @@ impl CodexHooksInstaller {
         let tmp_path = parent_dir.join(format!(".{file_name}.tmp.{}", new_uuid()));
         let write_res = (|| -> Result<(), std::io::Error> {
             fs::write(&tmp_path, &serialized)?;
+            #[cfg(unix)]
             fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
-            fs::rename(&tmp_path, &target)?;
+            atomic_replace_file(&tmp_path, &target)?;
+            #[cfg(unix)]
             fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
             Ok(())
         })();
@@ -624,24 +693,30 @@ impl CodexHooksInstaller {
 }
 
 fn is_executable(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
+    is_executable_file(path)
 }
 
 fn is_exact_case_executable(path: &Path, expected_name: &str) -> bool {
     if !is_executable(path) {
         return false;
     }
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    let Ok(entries) = fs::read_dir(parent) else {
-        return false;
-    };
-    entries
-        .filter_map(Result::ok)
-        .any(|e| e.file_name().to_str() == Some(expected_name))
+    #[cfg(windows)]
+    {
+        let _ = expected_name;
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let Ok(entries) = fs::read_dir(parent) else {
+            return false;
+        };
+        entries
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_str() == Some(expected_name))
+    }
 }
 
 fn make_backup_path(target: &Path, now: Timestamp) -> Result<PathBuf, CodexHooksInstallerError> {
