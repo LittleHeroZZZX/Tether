@@ -367,13 +367,39 @@ impl HubService {
                 } else if unbound_by_key.get(&key).map(|s| s.state) != Some(SessionState::Closed) {
                     self.cached_wild_sessions.lock().unwrap().insert(key, wild);
                 }
-            } else if wild.agent_type == AgentType::Antigravity
-                && (wild.is_live_rpc()
-                    || wild.is_database_source()
-                    || wild.state == SessionState::Closed)
-            {
-                if let Some(existing) = bound_by_key.get(&key) {
-                    if wild.state != existing.state {
+            } else if let Some(existing) = bound_by_key.get(&key) {
+                // Backfill empty bound-session label once the agent generates a real conversation title
+                if existing.label.trim().is_empty() {
+                    let wt = wild.title.trim();
+                    let ws_basename = wild
+                        .workspace_path
+                        .as_deref()
+                        .and_then(|p| std::path::Path::new(p.trim_end_matches('/')).file_name())
+                        .and_then(|n| n.to_str())
+                        .map(str::trim);
+                    if !wt.is_empty()
+                        && wt != "Antigravity Session"
+                        && wt != existing.external_session_id
+                        && !crate::handoff::text_sanitizer::is_raw_uuid(wt)
+                        && ws_basename != Some(wt)
+                        && self
+                            .store
+                            .update_session_label(&existing.id, wt, wild.last_active_at)
+                            .is_ok()
+                    {
+                        updated_db = true;
+                        let mut he = HubEvent::new(HubEventKind::SessionUpdated);
+                        he.task_id = existing.task_id.clone();
+                        he.session_id = Some(existing.id.clone());
+                        self.broadcast(he);
+                    }
+                }
+                if wild.agent_type == AgentType::Antigravity
+                    && (wild.is_live_rpc()
+                        || wild.is_database_source()
+                        || wild.state == SessionState::Closed)
+                    && wild.state != existing.state
+                {
                         let is_db_only = wild.is_database_source();
                         if wild.state != SessionState::Closed {
                             if let Some(last_ts) = existing.last_event_ts {
@@ -451,7 +477,6 @@ impl HubService {
                             }
                         }
                     }
-                }
             }
         }
 
@@ -1015,17 +1040,19 @@ impl HubService {
                     format!("{}\n\n{}", initial_task.title, initial_task.description)
                 }
             });
-        let resolved_label = label
+        let explicit_label = label
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| target.label.clone());
+            .map(str::to_string);
 
         let dispatch_req = SessionDispatchRequest {
             task: initial_task.clone(),
             target: target.clone(),
             prompt: resolved_prompt,
-            label: resolved_label.clone(),
+            // Only forward an explicit user-provided label as the remote conversation title;
+            // leaving it empty lets Antigravity auto-generate a topic title from the prompt
+            // instead of stamping the workspace target name (e.g. "repo (SSH: host)").
+            label: explicit_label.clone().unwrap_or_default(),
         };
         let dispatch_res = self.adapter_hub.dispatch_session(&dispatch_req).await?;
 
@@ -1033,7 +1060,7 @@ impl HubService {
         let mut new_sess = AgentSession::new(target.agent_type, &dispatch_res.external_session_id);
         new_sess.task_id = Some(initial_task.id.clone());
         new_sess.target_id = Some(target.id.clone());
-        new_sess.label = resolved_label;
+        new_sess.label = explicit_label.unwrap_or_default();
         new_sess.state = dispatch_res.initial_state;
         new_sess.last_hint = dispatch_res.hint;
         new_sess.environment_mode = Some(dispatch_res.environment_mode);

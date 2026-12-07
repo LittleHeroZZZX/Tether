@@ -1,9 +1,10 @@
-use crate::config::{AppAppearance, AppLanguage, PreferencesStore};
+use crate::config::{AppAppearance, AppLanguage, PreferencesStore, ShortcutConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 use tauri_plugin_updater::UpdaterExt;
 #[cfg(target_os = "macos")]
 use tether_core::adapters::macos_request_accessibility_prompt;
@@ -182,6 +183,7 @@ pub struct WebAppStateDTO {
     pub installing_remote_host: Option<String>,
     pub notification_auth_status: String,
     pub ai_notification_summary: bool,
+    pub shortcuts: ShortcutConfig,
     pub app_version: String,
     pub platform: String,
 }
@@ -189,6 +191,7 @@ pub struct WebAppStateDTO {
 pub struct UiMutableState {
     pub language: AppLanguage,
     pub appearance: AppAppearance,
+    pub shortcuts: ShortcutConfig,
     pub selected_destination: WebSidebarDestination,
     pub selected_task_id: Option<String>,
     pub codex_hooks_status: Option<CodexHooksStatus>,
@@ -250,6 +253,7 @@ impl AppRuntimeState {
         let language = ui.language.as_str().to_string();
         let appearance = ui.appearance.as_str().to_string();
         let effective_theme = ui.appearance.effective_theme().to_string();
+        let shortcuts = ui.shortcuts.clone();
         let selected_destination = include_navigation.then(|| ui.selected_destination.clone());
         let selected_task_id = include_navigation.then(|| ui.selected_task_id.clone());
         let codex_hooks_status = ui.codex_hooks_status.as_ref().map(Into::into);
@@ -355,6 +359,7 @@ impl AppRuntimeState {
             installing_remote_host,
             notification_auth_status,
             ai_notification_summary,
+            shortcuts,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             platform: current_platform_name().to_string(),
         }
@@ -474,7 +479,73 @@ impl AppRuntimeState {
     }
 }
 
+pub fn validate_shortcut_config(shortcuts: &ShortcutConfig) -> Result<(Option<Shortcut>, Option<Shortcut>), String> {
+    let parse_opt = |raw: &str| -> Result<Option<Shortcut>, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        trimmed
+            .parse::<Shortcut>()
+            .map(Some)
+            .map_err(|e| format!("Invalid shortcut '{trimmed}': {e}"))
+    };
+
+    let quick_add = parse_opt(&shortcuts.quick_add)?;
+    let show_app = parse_opt(&shortcuts.show_app)?;
+    let new_task = parse_opt(&shortcuts.new_task)?;
+    let search = parse_opt(&shortcuts.search)?;
+
+    if let (Some(a), Some(b)) = (quick_add, show_app) {
+        if a.id() == b.id() {
+            return Err("Global Quick Add and Switch to Tether cannot use the same shortcut".to_string());
+        }
+    }
+    if let (Some(a), Some(b)) = (new_task, search) {
+        if a.id() == b.id() {
+            return Err("New Task and Focus Search cannot use the same shortcut".to_string());
+        }
+    }
+    Ok((quick_add, show_app))
+}
+
+pub fn apply_global_shortcuts(
+    app: &AppHandle,
+    shortcuts: &ShortcutConfig,
+    suppress_activation: bool,
+) -> Result<(), String> {
+    let (quick_add, show_app) = validate_shortcut_config(shortcuts)?;
+    if suppress_activation {
+        return Ok(());
+    }
+
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+
+    if let Some(sc) = quick_add {
+        gs.register(sc).map_err(|e| {
+            format!(
+                "Failed to register global shortcut '{}': {e}",
+                shortcuts.quick_add
+            )
+        })?;
+    }
+    if let Some(sc) = show_app {
+        gs.register(sc).map_err(|e| {
+            format!(
+                "Failed to register global shortcut '{}': {e}",
+                shortcuts.show_app
+            )
+        })?;
+    }
+    Ok(())
+}
+
 pub fn show_main_window(app: &AppHandle, suppress_activation: bool) {
+    #[cfg(target_os = "macos")]
+    if !suppress_activation {
+        let _ = app.show();
+    }
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
@@ -549,6 +620,55 @@ pub async fn tether_rpc(
                     .write_string(PreferencesStore::KEY_APPEARANCE, appr.as_str());
             }
             serde_json::to_value(rt.emit_state(&app, false)).unwrap_or(json!({}))
+        }
+
+        "setShortcuts" => {
+            let parsed = params
+                .get("shortcuts")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<ShortcutConfig>(v).ok());
+            match parsed {
+                Some(raw_next) => {
+                    let next = raw_next.normalized();
+                    let prev = rt.ui.lock().unwrap().shortcuts.clone();
+                    match apply_global_shortcuts(&app, &next, rt.suppress_activation) {
+                        Ok(()) => {
+                            rt.ui.lock().unwrap().shortcuts = next.clone();
+                            rt.prefs.write_shortcuts(&next);
+                            let st = rt.emit_state(&app, false);
+                            json!({ "ok": true, "error": null, "state": st })
+                        }
+                        Err(err) => {
+                            // Roll back OS global shortcuts to previous valid configuration
+                            let _ = apply_global_shortcuts(&app, &prev, rt.suppress_activation);
+                            let st = rt.build_state_dto(false);
+                            json!({ "ok": false, "error": err, "state": st })
+                        }
+                    }
+                }
+                None => {
+                    let st = rt.build_state_dto(false);
+                    json!({ "ok": false, "error": "Invalid shortcuts payload", "state": st })
+                }
+            }
+        }
+
+        "resetShortcuts" => {
+            let defaults = ShortcutConfig::platform_default();
+            let prev = rt.ui.lock().unwrap().shortcuts.clone();
+            match apply_global_shortcuts(&app, &defaults, rt.suppress_activation) {
+                Ok(()) => {
+                    rt.ui.lock().unwrap().shortcuts = defaults.clone();
+                    rt.prefs.write_shortcuts(&defaults);
+                    let st = rt.emit_state(&app, false);
+                    json!({ "ok": true, "error": null, "state": st })
+                }
+                Err(err) => {
+                    let _ = apply_global_shortcuts(&app, &prev, rt.suppress_activation);
+                    let st = rt.build_state_dto(false);
+                    json!({ "ok": false, "error": err, "state": st })
+                }
+            }
         }
 
         "clearError" => {

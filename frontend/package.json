@@ -1,7 +1,7 @@
 {
   "name": "tether-frontend",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -11,6 +11,10 @@
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",
+    "@tiptap/markdown": "^3.35.1",
+    "@tiptap/pm": "^3.35.1",
+    "@tiptap/react": "^3.35.1",
+    "@tiptap/starter-kit": "^3.35.1",
     "framer-motion": "^14.14.0",
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",

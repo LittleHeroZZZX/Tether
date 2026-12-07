@@ -6,6 +6,7 @@ import { isSessionBoundToTask, sessionBoundTaskIds } from '../types';
 import { sessionStateLabel, t } from '../i18n';
 import { AgentBadge, cleanDisplayHint, EnvBadge, PROJECT_COLORS, resolveProjectColor, SessionStateBadge } from './Badges';
 import { SearchableSelect } from './SearchableSelect';
+import { MarkdownEditor } from './MarkdownEditor';
 import { EASE_SWIFT, SPRING_MODAL } from '../motion';
 
 export const NewTaskModal: React.FC<{
@@ -63,12 +64,13 @@ export const NewTaskModal: React.FC<{
             placeholder={t(lang, 'quickadd.placeholder')}
             className="h-10 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-[13.5px] font-medium text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--border-strong)] focus:outline-none"
           />
-          <textarea
-            rows={3}
+          <MarkdownEditor
             value={description}
-            onChange={(e) => setDescription(e.target.value)}
+            onChange={setDescription}
+            tone="elevated"
+            minHeight={78}
+            maxHeight={180}
             placeholder={t(lang, 'detail.description_placeholder')}
-            className="w-full resize-none rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--border-strong)] focus:outline-none"
           />
           <div className="grid grid-cols-2 gap-2.5">
             <SearchableSelect
@@ -373,12 +375,14 @@ export const DispatchModal: React.FC<{
             <label className="mb-1 block text-[11.5px] font-medium text-[var(--text-secondary)]">
               {t(lang, 'dispatch.prompt')}
             </label>
-            <textarea
-              rows={3}
+            <MarkdownEditor
+              resetKey={task.id}
               value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
+              onChange={setPrompt}
+              tone="elevated"
+              minHeight={88}
+              maxHeight={220}
               placeholder={t(lang, 'dispatch.prompt_placeholder')}
-              className="w-full resize-none rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3 text-[12.5px] text-[var(--text-primary)] focus:border-[var(--border-strong)] focus:outline-none"
             />
           </div>
         </div>

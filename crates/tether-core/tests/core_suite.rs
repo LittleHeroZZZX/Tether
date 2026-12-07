@@ -1406,6 +1406,105 @@ async fn test_antigravity_dispatch_conversation_service_and_remote_ssh() {
     assert_eq!(ssh_res.ssh_host.as_deref(), Some("dev-l40s-box"));
 }
 
+#[tokio::test]
+async fn test_antigravity_dispatch_omits_target_label_title_so_agent_auto_titles() {
+    struct CapturingHttp {
+        bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    }
+    #[async_trait::async_trait]
+    impl HttpTransport for CapturingHttp {
+        async fn post_json(
+            &self,
+            _url: &str,
+            _headers: &[(String, String)],
+            body: &[u8],
+        ) -> Result<HttpResponseData, String> {
+            let parsed: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+            self.bodies.lock().unwrap().push(parsed);
+            Ok(HttpResponseData {
+                status: 200,
+                body: serde_json::to_vec(&serde_json::json!({
+                    "conversation": { "id": "conv-auto-title" }
+                }))
+                .unwrap(),
+            })
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let daemon_dir = dir.path().join("daemon");
+    fs::create_dir_all(&daemon_dir).unwrap();
+    fs::write(
+        daemon_dir.join("hub_local.json"),
+        r#"{"pid":88889,"httpPort":41235,"csrfToken":"tok-local"}"#,
+    )
+    .unwrap();
+
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut cfg = AntigravityConfig::from_env(HashMap::new());
+    cfg.daemon_directory = daemon_dir;
+    cfg.summaries_database_path = dir.path().join("missing.db").to_string_lossy().to_string();
+    cfg.app_support_directory = dir.path().join("empty_app_support");
+    cfg.pid_is_alive = Arc::new(|pid| pid == 88889);
+    cfg.http_transport = Arc::new(CapturingHttp {
+        bodies: Arc::clone(&captured),
+    });
+    let adapter = AntigravityAdapter::new(cfg);
+
+    let store = TetherStore::open(Some(":memory:")).unwrap();
+    let adapter_hub = Arc::new(AdapterHub::new(adapter, CodexAdapter::default()));
+    let hub = HubService::new(store, Arc::new(NoopHandoffExecutor), adapter_hub, None);
+    let proj = hub
+        .create_project(None, "ue_service_to_lib".into(), "#2563eb".into(), None, false, PostActions::default())
+        .unwrap();
+    let mut target = WorkspaceTarget::new(
+        &proj.id,
+        "ue_service_to_lib (SSH: byted-dev-l40s-container)",
+        AgentType::Antigravity,
+        EnvironmentMode::Local,
+    );
+    target.workspace_path = "/workspace/ue_service_to_lib".to_string();
+    let target = hub.upsert_target(target).unwrap();
+    let task = hub
+        .create_task(
+            Some(proj.id.clone()),
+            None,
+            "UE 技术分享".into(),
+            "整理当前直播电商和视频电商 UE 获取流程".into(),
+            TaskPriority::P2,
+            Vec::new(),
+            None,
+            Vec::new(),
+            PostActions::default(),
+        )
+        .unwrap();
+
+    // 1. Dispatch without explicit label: must NOT send target.label as title
+    let (sess1, _, _) = hub
+        .dispatch_session(&task.id, Some(&target.id), None, None, ActionActor::Human)
+        .await
+        .unwrap();
+    assert_eq!(sess1.label, "");
+
+    // 2. Dispatch with explicit label: must send it as title
+    let (sess2, _, _) = hub
+        .dispatch_session(
+            &task.id,
+            Some(&target.id),
+            None,
+            Some("UE 链路梳理"),
+            ActionActor::Human,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sess2.label, "UE 链路梳理");
+
+    let bodies = captured.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].get("title").is_none(), "expected no forced title when label omitted: {:?}", bodies[0]);
+    assert_eq!(bodies[1].get("title").and_then(|v| v.as_str()), Some("UE 链路梳理"));
+}
+
 // MARK: - 16. Blocked State Stickiness, N:M Multi-Task Bindings & AI Session Context
 
 #[tokio::test]

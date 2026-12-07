@@ -43,6 +43,7 @@ import {
   StatusDot,
 } from './Badges';
 import { SearchableSelect } from './SearchableSelect';
+import { AutoResizeTextarea, MarkdownEditor } from './MarkdownEditor';
 import { isImeComposingEvent } from '../utils/ime';
 import { EASE_SWIFT, SPRING_CHECK, SPRING_PILL } from '../motion';
 
@@ -215,7 +216,6 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
   };
 
   const hasMilestones = Boolean(milestonesDraft.trim());
-  const milestonesRows = Math.min(8, Math.max(3, milestonesDraft.split('\n').length + (hasMilestones ? 1 : 0)));
   const milestonesUpdatedLabel = formatMilestoneUpdated(task.milestones_updated_at);
 
   const dueDateValue = task.due_at ? task.due_at.slice(0, 10) : '';
@@ -345,19 +345,14 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
         >
         {/* Editable Title (auto-wrapping multi-line so long titles never clip) */}
         <div>
-          <textarea
-            rows={2}
+          <AutoResizeTextarea
+            minRows={1}
+            maxHeight={110}
+            submitOnEnter
             value={titleDraft}
-            onChange={(e) => setTitleDraft(e.target.value)}
+            onChange={setTitleDraft}
             onBlur={commitTitle}
-            onKeyDown={(e) => {
-              if (isImeComposingEvent(e)) return;
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                e.currentTarget.blur();
-              }
-            }}
-            className="w-full resize-none bg-transparent text-[15px] font-semibold leading-snug tracking-tight text-[var(--text-primary)] focus:outline-none"
+            className="bg-transparent text-[15px] font-semibold tracking-tight text-[var(--text-primary)] focus:outline-none"
           />
           <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
             {parentTask && (
@@ -540,9 +535,10 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
               )}
             </div>
           </div>
-          <textarea
+          <MarkdownEditor
+            resetKey={task.id}
             value={milestonesDraft}
-            onChange={(e) => setMilestonesDraft(e.target.value)}
+            onChange={setMilestonesDraft}
             onFocus={() => {
               milestonesFocusedRef.current = true;
             }}
@@ -550,20 +546,11 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
               milestonesFocusedRef.current = false;
               commitMilestones();
             }}
-            onKeyDown={(e) => {
-              if (isImeComposingEvent(e)) return;
-              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                e.preventDefault();
-                e.currentTarget.blur();
-              }
-            }}
-            rows={milestonesRows}
+            onOpenURL={onOpenURL}
+            tone={hasMilestones ? 'emerald' : 'default'}
+            minHeight={84}
+            maxHeight={320}
             placeholder={t(lang, 'detail.milestones_placeholder')}
-            className={`w-full resize-y rounded-xl border p-3 text-[12.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none transition-colors ${
-              hasMilestones
-                ? 'border-emerald-500/25 bg-emerald-500/[0.04] focus:border-emerald-500/50 dark:bg-emerald-500/[0.06]'
-                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] focus:border-[var(--border-strong)]'
-            }`}
           />
         </div>
 
@@ -825,7 +812,7 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
                         className="truncate text-[12.5px] font-medium text-[var(--text-primary)]"
                         title={session.external_session_id}
                       >
-                        {session.label || session.external_session_id}
+                        {session.label || task.title || session.external_session_id}
                         {effIgnored && (
                           <span className="ml-1.5 rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
                             {t(lang, 'detail.ignored_badge')}
@@ -904,13 +891,16 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
           <h3 className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
             {t(lang, 'detail.description')}
           </h3>
-          <textarea
+          <MarkdownEditor
+            resetKey={task.id}
             value={descDraft}
-            onChange={(e) => setDescDraft(e.target.value)}
+            onChange={setDescDraft}
             onBlur={commitDesc}
-            rows={4}
+            onOpenURL={onOpenURL}
+            tone="default"
+            minHeight={92}
+            maxHeight={320}
             placeholder={t(lang, 'detail.description_placeholder')}
-            className="w-full resize-none rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 text-[12.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--border-strong)] focus:outline-none"
           />
         </div>
 

@@ -13,6 +13,8 @@ import type {
   PostActions,
   Project,
   RemindersSyncResult,
+  ShortcutConfig,
+  ShortcutUpdateResult,
   TaskPriority,
   TodoTask,
   UpdateCheckResult,
@@ -375,6 +377,12 @@ function createDemoState(): AppStatePayload {
     language: 'zh-Hans',
     appearance: 'dark',
     effective_theme: 'dark',
+    shortcuts: {
+      quick_add: 'Super+Shift+Space',
+      show_app: 'Alt+Shift+KeyT',
+      new_task: 'Super+KeyN',
+      search: 'Super+KeyF',
+    },
     selected_task_id: 'task-1',
     codex_hooks_status: {
       installed: true,
@@ -476,6 +484,23 @@ async function invoke<T = unknown>(method: string, params: Record<string, unknow
       mockState = { ...mockState, appearance, effective_theme };
       listeners.forEach((fn) => fn({ type: 'state', payload: mockState }));
       return mockState as unknown as T;
+    }
+    case 'setShortcuts': {
+      const shortcuts = params.shortcuts as ShortcutConfig;
+      mockState = { ...mockState, shortcuts };
+      listeners.forEach((fn) => fn({ type: 'state', payload: mockState }));
+      return { ok: true, error: null, state: mockState } as unknown as T;
+    }
+    case 'resetShortcuts': {
+      const shortcuts: ShortcutConfig = {
+        quick_add: 'Super+Shift+Space',
+        show_app: 'Alt+Shift+KeyT',
+        new_task: 'Super+KeyN',
+        search: 'Super+KeyF',
+      };
+      mockState = { ...mockState, shortcuts };
+      listeners.forEach((fn) => fn({ type: 'state', payload: mockState }));
+      return { ok: true, error: null, state: mockState } as unknown as T;
     }
     case 'createTask': {
       const now = new Date().toISOString();
@@ -746,6 +771,9 @@ export const tetherBridge = {
   reload: () => invoke<AppStatePayload>('reload'),
   setLanguage: (language: AppLanguage) => invoke<AppStatePayload>('setLanguage', { language }),
   setAppearance: (appearance: AppAppearance) => invoke<AppStatePayload>('setAppearance', { appearance }),
+  setShortcuts: (shortcuts: ShortcutConfig) =>
+    invoke<ShortcutUpdateResult>('setShortcuts', { shortcuts }),
+  resetShortcuts: () => invoke<ShortcutUpdateResult>('resetShortcuts'),
   clearError: () => invoke<AppStatePayload>('clearError'),
 
   // Window & Surface controls

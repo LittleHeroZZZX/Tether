@@ -33,7 +33,8 @@ import { statusLabel, t } from '../i18n';
 import { resolveProjectColor, TetherLogo } from './Badges';
 import { tetherBridge } from '../bridge';
 import { isImeComposingEvent } from '../utils/ime';
-import { isMacPlatform, quickAddShortcutLabel } from '../utils/platform';
+import { isMacPlatform } from '../utils/platform';
+import { defaultShortcutConfig, formatShortcutDisplay } from '../utils/shortcuts';
 import { SPRING_PILL } from '../motion';
 
 export const ALL_SIDEBAR_STATUS_ORDER: TaskStatus[] = [
@@ -299,7 +300,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
           whileTap={{ scale: 0.94 }}
           type="button"
           onClick={onOpenQuickAdd}
-          title={`${t(lang, 'nav.quick_add')} (${quickAddShortcutLabel(state.platform)})`}
+          title={(() => {
+            const acc = state.shortcuts?.quick_add ?? defaultShortcutConfig(state.platform).quick_add;
+            const formatted = formatShortcutDisplay(acc, state.platform);
+            return formatted ? `${t(lang, 'nav.quick_add')} (${formatted})` : t(lang, 'nav.quick_add');
+          })()}
           className="flex h-6.5 w-6.5 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] shadow-2xs transition hover:border-[var(--accent-border)] hover:text-[var(--accent-fg)]"
         >
           <Plus className="h-3.5 w-3.5" />

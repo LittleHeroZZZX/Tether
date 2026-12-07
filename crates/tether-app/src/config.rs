@@ -209,6 +209,81 @@ fn detect_windows_dark_theme() -> bool {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortcutConfig {
+    #[serde(default = "ShortcutConfig::default_quick_add")]
+    pub quick_add: String,
+    #[serde(default = "ShortcutConfig::default_show_app")]
+    pub show_app: String,
+    #[serde(default = "ShortcutConfig::default_new_task")]
+    pub new_task: String,
+    #[serde(default = "ShortcutConfig::default_search")]
+    pub search: String,
+}
+
+impl ShortcutConfig {
+    pub fn default_quick_add() -> String {
+        #[cfg(target_os = "macos")]
+        {
+            "Super+Shift+Space".to_string()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            "Alt+Shift+Space".to_string()
+        }
+    }
+
+    pub fn default_show_app() -> String {
+        "Alt+Shift+KeyT".to_string()
+    }
+
+    pub fn default_new_task() -> String {
+        #[cfg(target_os = "macos")]
+        {
+            "Super+KeyN".to_string()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            "Control+KeyN".to_string()
+        }
+    }
+
+    pub fn default_search() -> String {
+        #[cfg(target_os = "macos")]
+        {
+            "Super+KeyF".to_string()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            "Control+KeyF".to_string()
+        }
+    }
+
+    pub fn platform_default() -> Self {
+        Self {
+            quick_add: Self::default_quick_add(),
+            show_app: Self::default_show_app(),
+            new_task: Self::default_new_task(),
+            search: Self::default_search(),
+        }
+    }
+
+    pub fn normalized(&self) -> Self {
+        Self {
+            quick_add: self.quick_add.trim().to_string(),
+            show_app: self.show_app.trim().to_string(),
+            new_task: self.new_task.trim().to_string(),
+            search: self.search.trim().to_string(),
+        }
+    }
+}
+
+impl Default for ShortcutConfig {
+    fn default() -> Self {
+        Self::platform_default()
+    }
+}
+
 pub struct PreferencesStore {
     path: PathBuf,
 }
@@ -217,6 +292,7 @@ impl PreferencesStore {
     pub const KEY_LANGUAGE: &'static str = "tether.language";
     pub const KEY_APPEARANCE: &'static str = "tether.appearance";
     pub const KEY_ONBOARDING_COMPLETED: &'static str = "tether.onboarding_completed";
+    pub const KEY_SHORTCUTS: &'static str = "tether.shortcuts";
 
     pub fn from_env(env: &HashMap<String, String>) -> Self {
         let path = if let Some(tether_home) = env.get("TETHER_HOME").filter(|s| !s.trim().is_empty()) {
@@ -292,6 +368,19 @@ impl PreferencesStore {
         self.read_string(Self::KEY_ONBOARDING_COMPLETED)
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
     }
+
+    pub fn resolve_shortcuts(&self) -> ShortcutConfig {
+        self.read_string(Self::KEY_SHORTCUTS)
+            .and_then(|raw| serde_json::from_str::<ShortcutConfig>(&raw).ok())
+            .map(|sc| sc.normalized())
+            .unwrap_or_else(ShortcutConfig::platform_default)
+    }
+
+    pub fn write_shortcuts(&self, shortcuts: &ShortcutConfig) {
+        if let Ok(raw) = serde_json::to_string(&shortcuts.normalized()) {
+            self.write_string(Self::KEY_SHORTCUTS, &raw);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -325,5 +414,27 @@ mod tests {
         assert!(opts.is_headless);
         assert_eq!(opts.db_path.as_deref(), Some("/tmp/a.sqlite"));
         assert_eq!(opts.socket_path.as_deref(), Some("/tmp/a.sock"));
+    }
+
+    #[test]
+    fn shortcuts_persistence_and_defaults() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut env = HashMap::new();
+        env.insert(
+            "TETHER_HOME".to_string(),
+            dir.path().to_string_lossy().to_string(),
+        );
+        let store = PreferencesStore::from_env(&env);
+        let defaults = store.resolve_shortcuts();
+        assert_eq!(defaults, ShortcutConfig::platform_default());
+
+        let custom = ShortcutConfig {
+            quick_add: "Alt+Shift+KeyQ".to_string(),
+            show_app: "Super+Shift+KeyT".to_string(),
+            new_task: "Super+KeyK".to_string(),
+            search: "".to_string(),
+        };
+        store.write_shortcuts(&custom);
+        assert_eq!(store.resolve_shortcuts(), custom);
     }
 }

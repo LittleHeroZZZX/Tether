@@ -44,6 +44,7 @@ import { CmdJumpTipToast } from './components/CmdJumpTipToast';
 import { useCmdPressed } from './hooks/useCmdPressed';
 import { useCmdJumpTip } from './hooks/useCmdJumpTip';
 import { setRuntimePlatform } from './utils/platform';
+import { defaultShortcutConfig, matchesShortcutEvent } from './utils/shortcuts';
 import { EASE_SWIFT } from './motion';
 
 function readStoredWidth(key: string, fallback: number, min: number, max: number): number {
@@ -507,20 +508,28 @@ export const App: React.FC = () => {
     }
   }, [state?.effective_theme]);
 
-  // Global keyboard shortcuts inside Main window
+  // Customizable keyboard shortcuts inside Main window
+  const activeShortcuts = useMemo(
+    () => state?.shortcuts ?? defaultShortcutConfig(state?.platform),
+    [state?.shortcuts, state?.platform]
+  );
+
   useEffect(() => {
     if (surface !== 'main') return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (isImeComposingEvent(e)) return;
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+      if (document.body.dataset.recordingShortcut === 'true') return;
+      if (matchesShortcutEvent(e, activeShortcuts.search)) {
         e.preventDefault();
         searchInputRef.current?.focus();
-      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'n' && !e.shiftKey) {
+      } else if (matchesShortcutEvent(e, activeShortcuts.new_task)) {
         e.preventDefault();
         setShowNewTask(true);
       } else if (e.key === 'Escape') {
-        const activeTag = (document.activeElement?.tagName ?? '').toLowerCase();
-        const isTypingInForm = activeTag === 'input' || activeTag === 'textarea';
+        const activeEl = document.activeElement as HTMLElement | null;
+        const activeTag = (activeEl?.tagName ?? '').toLowerCase();
+        const isTypingInForm =
+          activeTag === 'input' || activeTag === 'textarea' || Boolean(activeEl?.isContentEditable);
         if (!isTypingInForm) {
           setShowNewTask(false);
           setShowProjectModal(false);
@@ -533,7 +542,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [surface]);
+  }, [surface, activeShortcuts]);
 
   // Step 1: Tasks scoped to the active single-selected Sidebar Project / Inbox / All Projects
   const scopeTasks = useMemo(() => {
@@ -911,6 +920,18 @@ export const App: React.FC = () => {
                 sidebarShowZero={sidebarShowZero}
                 onChangeSidebarStatuses={setSidebarStatuses}
                 onChangeSidebarShowZero={setSidebarShowZero}
+                onUpdateShortcuts={(shortcuts) =>
+                  tetherBridge.setShortcuts(shortcuts).then((res) => {
+                    if (res.state) applyState(res.state);
+                    return res;
+                  })
+                }
+                onResetShortcuts={() =>
+                  tetherBridge.resetShortcuts().then((res) => {
+                    if (res.state) applyState(res.state);
+                    return res;
+                  })
+                }
                 onImportSelectedTargets={(targets, intoProjectId) =>
                   void tetherBridge
                     .importSelectedTargets(targets, !intoProjectId, intoProjectId)

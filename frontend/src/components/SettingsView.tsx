@@ -9,6 +9,7 @@ import {
   Download,
   FolderGit2,
   Globe,
+  Keyboard,
   ListChecks,
   Loader2,
   Monitor,
@@ -16,6 +17,7 @@ import {
   Plug,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Server,
   Settings,
@@ -28,7 +30,12 @@ import {
   Unlink,
   X,
 } from 'lucide-react';
-import { isMacPlatform, modKeyLabel, quickAddShortcutLabel } from '../utils/platform';
+import { isMacPlatform } from '../utils/platform';
+import {
+  captureShortcutFromKeyboardEvent,
+  defaultShortcutConfig,
+  formatShortcutDisplay,
+} from '../utils/shortcuts';
 import type {
   AgentType,
   AppAppearance,
@@ -41,6 +48,8 @@ import type {
   HandoffTrigger,
   NotifyMode,
   SettingsTab,
+  ShortcutConfig,
+  ShortcutUpdateResult,
   TaskStatus,
   UpdateCheckResult,
   UpdateProgressEvent,
@@ -65,6 +74,8 @@ interface SettingsViewProps {
   sidebarShowZero: boolean;
   onChangeSidebarStatuses: (next: TaskStatus[]) => void;
   onChangeSidebarShowZero: (next: boolean) => void;
+  onUpdateShortcuts: (shortcuts: ShortcutConfig) => Promise<ShortcutUpdateResult>;
+  onResetShortcuts: () => Promise<ShortcutUpdateResult>;
   onImportSelectedTargets: (targets: DiscoveredTarget[], intoProjectId?: string | null) => void;
   onOpenOnboarding: () => void;
   onUpsertTarget: (target: {
@@ -125,6 +136,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   sidebarShowZero,
   onChangeSidebarStatuses,
   onChangeSidebarShowZero,
+  onUpdateShortcuts,
+  onResetShortcuts,
   onImportSelectedTargets,
   onOpenOnboarding,
   onUpsertTarget,
@@ -219,6 +232,86 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [ruleEnabledOnly, setRuleEnabledOnly] = useState(false);
   const [isSendingTestNotif, setIsSendingTestNotif] = useState(false);
   const [testNotifFeedback, setTestNotifFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+  const [recordingShortcut, setRecordingShortcut] = useState<keyof ShortcutConfig | null>(null);
+  const [shortcutFeedback, setShortcutFeedback] = useState<string | null>(null);
+  const [isSavingShortcut, setIsSavingShortcut] = useState(false);
+
+  const effectiveShortcuts = useMemo(
+    () => state.shortcuts ?? defaultShortcutConfig(state.platform),
+    [state.shortcuts, state.platform]
+  );
+
+  useEffect(() => {
+    if (!recordingShortcut) {
+      delete document.body.dataset.recordingShortcut;
+      return;
+    }
+    document.body.dataset.recordingShortcut = 'true';
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const captured = captureShortcutFromKeyboardEvent(e);
+      if (captured.status === 'ignore') return;
+      if (captured.status === 'cancel') {
+        setRecordingShortcut(null);
+        setShortcutFeedback(null);
+        return;
+      }
+      if (captured.status === 'invalid') {
+        setShortcutFeedback(
+          captured.reason === 'need_modifier'
+            ? t(lang, 'settings.shortcut.need_modifier')
+            : t(lang, 'settings.shortcut.unsupported')
+        );
+        return;
+      }
+
+      const key = recordingShortcut;
+      const peerKey: keyof ShortcutConfig =
+        key === 'quick_add'
+          ? 'show_app'
+          : key === 'show_app'
+            ? 'quick_add'
+            : key === 'new_task'
+              ? 'search'
+              : 'new_task';
+      if (
+        effectiveShortcuts[peerKey] &&
+        effectiveShortcuts[peerKey].toLowerCase() === captured.shortcut.toLowerCase()
+      ) {
+        setShortcutFeedback(t(lang, 'settings.shortcut.duplicate'));
+        return;
+      }
+
+      const next: ShortcutConfig = {
+        ...effectiveShortcuts,
+        [key]: captured.shortcut,
+      };
+      setRecordingShortcut(null);
+      setShortcutFeedback(null);
+      setIsSavingShortcut(true);
+      void onUpdateShortcuts(next)
+        .then((res) => {
+          if (!res.ok && res.error) {
+            setShortcutFeedback(res.error);
+          }
+        })
+        .finally(() => setIsSavingShortcut(false));
+    };
+
+    const onBlur = () => {
+      setRecordingShortcut(null);
+    };
+
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      delete document.body.dataset.recordingShortcut;
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [recordingShortcut, effectiveShortcuts, lang, onUpdateShortcuts]);
 
   const projectLastActivity = useMemo(() => {
     const map = new Map<string, string>();
@@ -243,7 +336,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   }, [tab, state.codex_hooks_status, state.antigravity_hooks_status, onRefreshHooks, onRefreshAntigravityHooks]);
 
   const isMac = isMacPlatform(state.platform);
-  const modKey = modKeyLabel(state.platform);
 
   useEffect(() => {
     if (!isMac && tab === 'reminders') {
@@ -467,22 +559,127 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
               {/* Shortcuts Card */}
               <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
-                <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
-                  {t(lang, 'settings.shortcuts')}
-                </h2>
-                <div className="mt-3 divide-y divide-[var(--border-subtle)]">
-                  {[
-                    { label: t(lang, 'settings.shortcut.quick_add'), keys: quickAddShortcutLabel(state.platform) },
-                    { label: t(lang, 'settings.shortcut.new_task'), keys: `${modKey} N` },
-                    { label: t(lang, 'settings.shortcut.search'), keys: `${modKey} F` },
-                  ].map((item) => (
-                    <div key={item.label} className="flex items-center justify-between py-2.5">
-                      <span className="text-[13px] text-[var(--text-secondary)]">{item.label}</span>
-                      <kbd className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[11.5px] text-[var(--text-primary)]">
-                        {item.keys}
-                      </kbd>
+                <div className="flex items-start justify-between gap-4">
+                  <div className="flex items-start gap-3">
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)]">
+                      <Keyboard className="h-4 w-4" />
                     </div>
-                  ))}
+                    <div>
+                      <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
+                        {t(lang, 'settings.shortcuts')}
+                      </h2>
+                      <p className="mt-0.5 text-[12.5px] text-[var(--text-muted)]">
+                        {t(lang, 'settings.shortcuts_desc')}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isSavingShortcut}
+                    onClick={() => {
+                      setRecordingShortcut(null);
+                      setShortcutFeedback(null);
+                      setIsSavingShortcut(true);
+                      void onResetShortcuts()
+                        .then((res) => {
+                          if (!res.ok && res.error) setShortcutFeedback(res.error);
+                        })
+                        .finally(() => setIsSavingShortcut(false));
+                    }}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    {t(lang, 'settings.shortcut.reset')}
+                  </button>
+                </div>
+
+                {shortcutFeedback && (
+                  <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-700 dark:text-amber-300">
+                    <span>{shortcutFeedback}</span>
+                    <button
+                      type="button"
+                      onClick={() => setShortcutFeedback(null)}
+                      className="rounded p-0.5 hover:bg-amber-500/15"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                <div className="mt-3.5 divide-y divide-[var(--border-subtle)]">
+                  {(
+                    [
+                      { key: 'quick_add' as const, label: t(lang, 'settings.shortcut.quick_add'), global: true },
+                      { key: 'show_app' as const, label: t(lang, 'settings.shortcut.show_app'), global: true },
+                      { key: 'new_task' as const, label: t(lang, 'settings.shortcut.new_task'), global: false },
+                      { key: 'search' as const, label: t(lang, 'settings.shortcut.search'), global: false },
+                    ] as const
+                  ).map((item) => {
+                    const rawVal = effectiveShortcuts[item.key] ?? '';
+                    const formatted = formatShortcutDisplay(rawVal, state.platform);
+                    const isRecording = recordingShortcut === item.key;
+                    return (
+                      <div key={item.key} className="flex items-center justify-between gap-3 py-2.5">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="text-[13px] text-[var(--text-secondary)]">{item.label}</span>
+                          <span
+                            className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                              item.global
+                                ? 'border border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-fg)]'
+                                : 'border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-muted)]'
+                            }`}
+                          >
+                            {item.global
+                              ? t(lang, 'settings.shortcut.scope_global')
+                              : t(lang, 'settings.shortcut.scope_app')}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={isSavingShortcut}
+                            onClick={() => {
+                              setShortcutFeedback(null);
+                              setRecordingShortcut(isRecording ? null : item.key);
+                            }}
+                            className={`min-w-[110px] rounded-lg border px-2.5 py-1 text-center font-mono text-[11.5px] transition ${
+                              isRecording
+                                ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-fg)] ring-2 ring-[var(--ring-focus)] animate-pulse'
+                                : formatted
+                                  ? 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:border-[var(--accent-border)]'
+                                  : 'border-dashed border-[var(--border-strong)] bg-transparent text-[var(--text-muted)] hover:border-[var(--accent-border)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            {isRecording
+                              ? t(lang, 'settings.shortcut.press_keys')
+                              : formatted || t(lang, 'settings.shortcut.not_set')}
+                          </button>
+                          {rawVal && !isRecording && (
+                            <button
+                              type="button"
+                              disabled={isSavingShortcut}
+                              title={t(lang, 'settings.shortcut.clear')}
+                              onClick={() => {
+                                setShortcutFeedback(null);
+                                setIsSavingShortcut(true);
+                                void onUpdateShortcuts({
+                                  ...effectiveShortcuts,
+                                  [item.key]: '',
+                                })
+                                  .then((res) => {
+                                    if (!res.ok && res.error) setShortcutFeedback(res.error);
+                                  })
+                                  .finally(() => setIsSavingShortcut(false));
+                              }}
+                              className="rounded-md p-1 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
 

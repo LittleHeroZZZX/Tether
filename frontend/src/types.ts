@@ -283,6 +283,19 @@ export type SidebarDestination =
   | { kind: 'wildSessions' }
   | { kind: 'settings' };
 
+export interface ShortcutConfig {
+  quick_add: string;
+  show_app: string;
+  new_task: string;
+  search: string;
+}
+
+export interface ShortcutUpdateResult {
+  ok: boolean;
+  error?: string | null;
+  state?: AppStatePayload;
+}
+
 export interface AppStatePayload {
   counts: HubCounts;
   projects: Project[];
@@ -314,6 +327,7 @@ export interface AppStatePayload {
   installing_remote_host?: string | null;
   notification_auth_status?: 'authorized' | 'provisional' | 'not_determined' | 'denied' | 'unsupported';
   ai_notification_summary?: boolean;
+  shortcuts?: ShortcutConfig;
   app_version?: string;
   platform?: 'macos' | 'windows' | 'linux';
 }

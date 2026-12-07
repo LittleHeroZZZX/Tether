@@ -5,8 +5,8 @@ mod config;
 mod headless;
 
 use bridge::{
-    hide_popover_window, show_main_window, tether_rpc, toggle_quickadd_window, AppRuntimeState,
-    UiMutableState, WebSidebarDestination, TRAY_ID,
+    apply_global_shortcuts, hide_popover_window, show_main_window, tether_rpc,
+    toggle_quickadd_window, AppRuntimeState, UiMutableState, WebSidebarDestination, TRAY_ID,
 };
 use config::{LaunchOptions, PreferencesStore};
 use std::collections::HashMap;
@@ -17,7 +17,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 #[cfg(target_os = "macos")]
 use tauri::{ActivationPolicy, TitleBarStyle};
 use tauri::{Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder};
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tether_core::adapters::{AdapterHub, RemindersSyncService, SshTunnelManager, WindowFocuser};
 use tether_core::handoff::{
     macos_notifications_auth_status, macos_notifications_init, macos_notifications_request_auth,
@@ -25,17 +25,6 @@ use tether_core::handoff::{
 };
 use tether_core::ipc::{HubService, IpcError, IpcServer, SocketPathResolver};
 use tether_core::storage::TetherStore;
-
-fn quickadd_shortcut_modifiers() -> Modifiers {
-    #[cfg(target_os = "macos")]
-    {
-        Modifiers::SUPER | Modifiers::SHIFT
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Modifiers::ALT | Modifiers::SHIFT
-    }
-}
 
 fn position_popover_near_tray(
     pop: &tauri::WebviewWindow,
@@ -117,6 +106,7 @@ fn main() -> ExitCode {
     let initial_language = prefs.resolve_initial_language(&env);
     let initial_appearance = prefs.resolve_initial_appearance(&env);
     let initial_onboarding_completed = prefs.resolve_onboarding_completed(&env);
+    let initial_shortcuts = prefs.resolve_shortcuts();
 
     let store = match TetherStore::open(options.db_path.as_deref()) {
         Ok(s) => s,
@@ -152,6 +142,7 @@ fn main() -> ExitCode {
         ui: Mutex::new(UiMutableState {
             language: initial_language,
             appearance: initial_appearance,
+            shortcuts: initial_shortcuts.clone(),
             selected_destination: WebSidebarDestination::All,
             selected_task_id: None,
             codex_hooks_status: Some(initial_hooks_status),
@@ -181,8 +172,8 @@ fn main() -> ExitCode {
 
     let rt_for_setup = Arc::clone(&runtime_state);
     let rt_for_exit = Arc::clone(&runtime_state);
+    let rt_for_shortcut = Arc::clone(&runtime_state);
     let socket_for_setup = resolved_socket.clone();
-    let shortcut_mods = quickadd_shortcut_modifiers();
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
@@ -190,10 +181,22 @@ fn main() -> ExitCode {
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(move |app, shortcut, event| {
-                    if event.state() == ShortcutState::Pressed
-                        && shortcut.matches(shortcut_mods, Code::Space)
-                    {
-                        toggle_quickadd_window(app, suppress_activation);
+                    if event.state() == ShortcutState::Pressed {
+                        let sc = rt_for_shortcut.ui.lock().unwrap().shortcuts.clone();
+                        let matches_acc = |acc: &str| {
+                            let trimmed = acc.trim();
+                            !trimmed.is_empty()
+                                && trimmed
+                                    .parse::<Shortcut>()
+                                    .ok()
+                                    .is_some_and(|parsed| parsed.id() == shortcut.id())
+                        };
+                        if matches_acc(&sc.quick_add) {
+                            toggle_quickadd_window(app, suppress_activation);
+                        } else if matches_acc(&sc.show_app) {
+                            hide_popover_window(app);
+                            show_main_window(app, suppress_activation);
+                        }
                     }
                 })
                 .build(),
@@ -534,10 +537,19 @@ fn main() -> ExitCode {
                 })
                 .build(app)?;
 
-            // 5. Register global Quick Add shortcut (macOS: Cmd+Shift+Space, Windows/Linux: Alt+Shift+Space)
-            if !suppress_activation {
-                let shortcut = Shortcut::new(Some(shortcut_mods), Code::Space);
-                let _ = app.global_shortcut().register(shortcut);
+            // 5. Register customizable global shortcuts (Quick Add + Switch to Tether)
+            if !suppress_activation
+                && apply_global_shortcuts(app.handle(), &initial_shortcuts, suppress_activation)
+                    .is_err()
+            {
+                // Fallback: register each valid global shortcut independently so one OS conflict doesn't block the other
+                let _ = app.global_shortcut().unregister_all();
+                if let Ok(sc) = initial_shortcuts.quick_add.trim().parse::<Shortcut>() {
+                    let _ = app.global_shortcut().register(sc);
+                }
+                if let Ok(sc) = initial_shortcuts.show_app.trim().parse::<Shortcut>() {
+                    let _ = app.global_shortcut().register(sc);
+                }
             }
 
             // 6. Subscribe to live HubService events -> emit "tether-event" & refresh tray counts

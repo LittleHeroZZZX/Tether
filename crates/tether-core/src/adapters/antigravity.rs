@@ -1280,8 +1280,9 @@ print(json.dumps({"rpc": rpc_map, "db": db_rows}, ensure_ascii=False))"#;
         {
             create_body.insert("projectId".to_string(), Value::String(ap.to_string()));
         }
-        if !request.label.trim().is_empty() {
-            create_body.insert("title".to_string(), Value::String(request.label.trim().to_string()));
+        let explicit_title = request.label.trim();
+        if !explicit_title.is_empty() && explicit_title != target.label.trim() {
+            create_body.insert("title".to_string(), Value::String(explicit_title.to_string()));
         }
         if !request.prompt.trim().is_empty() {
             create_body.insert(
@@ -2009,10 +2010,11 @@ impl AgentAdapter for AntigravityAdapter {
         {
             create_body.insert("projectId".to_string(), Value::String(ap.to_string()));
         }
-        if !request.label.trim().is_empty() {
+        let explicit_title = request.label.trim();
+        if !explicit_title.is_empty() && explicit_title != target.label.trim() {
             create_body.insert(
                 "title".to_string(),
-                Value::String(request.label.trim().to_string()),
+                Value::String(explicit_title.to_string()),
             );
         }
         if !request.prompt.trim().is_empty() {
@@ -2103,8 +2105,9 @@ impl AgentAdapter for AntigravityAdapter {
         if !env_cfg.is_empty() {
             start_body.insert("projectEnvConfig".to_string(), Value::Object(env_cfg));
         }
-        if !request.label.trim().is_empty() {
-            start_body.insert("title".to_string(), Value::String(request.label.clone()));
+        let explicit_title = request.label.trim();
+        if !explicit_title.is_empty() && explicit_title != target.label.trim() {
+            start_body.insert("title".to_string(), Value::String(explicit_title.to_string()));
         }
 
         let mut selected_hub = None;
